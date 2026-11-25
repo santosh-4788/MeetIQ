@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { AnimatePresence, motion } from 'motion/react'
-import { Bell, CalendarClock, Camera, CheckCheck, ChevronDown, ChevronRight, KeyRound, LoaderCircle, LogOut, Menu, Plus, Search, UserRound } from 'lucide-react'
+import { Bell, CalendarClock, Camera, CheckCheck, ChevronDown, ChevronRight, KeyRound, LoaderCircle, LogOut, Menu, Palette, Plus, Search, UserRound } from 'lucide-react'
 import { NOTIFICATIONS_CHANGED, notificationsApi, type AppNotification } from '../api/notifications'
 import { useAuth } from '../auth/AuthContext'
 import { Avatar } from '../components/ui/Avatar'
@@ -398,6 +398,7 @@ function ProfileMenu() {
             </div>
             <div className="p-1.5">
               <MenuLink to="/settings" icon={<UserRound className="size-4" />} onClick={() => setOpen(false)}>My profile &amp; settings</MenuLink>
+              <MenuLink to="/settings#appearance" icon={<Palette className="size-4" />} onClick={() => setOpen(false)}>Theme &amp; appearance</MenuLink>
               <button role="menuitem" type="button" onClick={() => (setOpen(false), setPhotoOpen(true))} className="flex w-full items-center gap-2.5 rounded-sm px-2.5 py-2 text-[13px] font-medium text-ink hover:bg-canvas" data-testid="menu-profile-photo">
                 <Camera className="size-4" /> Change profile picture
               </button>

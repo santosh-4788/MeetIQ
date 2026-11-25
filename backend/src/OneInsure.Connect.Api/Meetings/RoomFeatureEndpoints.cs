@@ -48,7 +48,9 @@ public static class RoomFeatureEndpoints
         public const string ChatAdvanced = "CHAT_ADVANCED";
         /// <summary>Task collaboration (V033, 21 Nov 2026): assign tasks, review before close, comments, proof files, shared notes; needs CHAT and CHAT_TASKS.</summary>
         public const string TaskCollab = "TASK_COLLAB";
-        public static readonly string[] Features = [Reactions, Polls, PrivateChat, Whiteboard, BackgroundEffects, NoiseSuppression, CameraFlip, MeetingMinutes, Chat, ChatCalls, ChatTasks, ChatAdvanced, TaskCollab];
+        /// <summary>Video calls from Chat (V035, 24 Nov 2026); needs CHAT and CHAT_CALLS on as well. Off: calls stay audio only.</summary>
+        public const string ChatVideo = "CHAT_VIDEO";
+        public static readonly string[] Features = [Reactions, Polls, PrivateChat, Whiteboard, BackgroundEffects, NoiseSuppression, CameraFlip, MeetingMinutes, Chat, ChatCalls, ChatTasks, ChatAdvanced, TaskCollab, ChatVideo];
     }
 
     sealed record SettingRow(string FeatureKey, bool IsEnabled, DateTime ModifiedUtc, string? ModifiedBy);

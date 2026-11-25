@@ -271,12 +271,12 @@ ok.photo = await tc('CP-07', 'Profile picture: edit from My profile, preview, sa
 ok.desig = await tc('CP-08', 'Designations Sr Project Manager / Tech Head shown in contact info', 'contact info shows the new designations (not in the list or header)', async () => {
   await openChat(hema, ashitConv)
   check(!/Sr Project Manager/.test(await hema.getByTestId('chat-subtitle').innerText()), 'designation in the header')
-  await hema.getByRole('button', { name: 'Contact info' }).click()
+  await hema.getByRole('button', { name: 'More options' }).click(); await hema.getByTestId('chat-menu-info').click()
   await hema.getByText('Sr Project Manager').last().waitFor()
   await shot(hema, '11-designation-sr-project-manager')
   await openChat(hema, longConv)
   check(!/Tech Head/.test(await hema.getByTestId('chat-subtitle').innerText()), 'designation in the header')
-  await hema.getByRole('button', { name: 'Contact info' }).click()
+  await hema.getByRole('button', { name: 'More options' }).click(); await hema.getByTestId('chat-menu-info').click()
   await hema.getByText('Tech Head').last().waitFor()
   await shot(hema, '12-designation-tech-head')
   return 'both shown in contact info; not in list or header'

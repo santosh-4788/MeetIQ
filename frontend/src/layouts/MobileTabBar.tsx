@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { NavLink } from 'react-router-dom'
 import { Bell, CalendarDays, LayoutDashboard, MessagesSquare, Plus, Sun } from 'lucide-react'
 import { useAuth } from '../auth/AuthContext'
@@ -26,11 +26,26 @@ export function MobileTabBar() {
     chat.status?.enabled && chat.status.tasks && { to: '/my-day', label: 'My Day', icon: Sun },
     can('notifications.view') && { to: '/notifications', label: 'Alerts', icon: Bell },
   ].filter((t): t is { to: string; label: string; icon: typeof Plus; badge?: number } => !!t)
+  // 25 Nov 2026: the bar's real height (it differs by phone and browser) for pages that fill the screen above it (Chat).
+  const bar = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const el = bar.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const root = document.documentElement
+    const set = () => root.style.setProperty('--oic-tabbar-h', `${Math.round(el.getBoundingClientRect().height)}px`)
+    set()
+    const ro = new ResizeObserver(set)
+    ro.observe(el)
+    return () => {
+      ro.disconnect()
+      root.style.removeProperty('--oic-tabbar-h')
+    }
+  }, [tabs.length])
   if (tabs.length < 2) return null
 
   return (
     <>
-      <nav aria-label="Quick navigation" className="oic-tabbar fixed inset-x-0 bottom-0 z-30 border-t border-line bg-surface/95 backdrop-blur md:hidden" data-testid="mobile-tabbar">
+      <nav ref={bar} aria-label="Quick navigation" className="oic-tabbar fixed inset-x-0 bottom-0 z-30 border-t border-line bg-surface/95 backdrop-blur md:hidden" data-testid="mobile-tabbar">
         <ul className="mx-auto flex max-w-[560px] items-stretch justify-around">
           {tabs.map(({ to, label, icon: Icon, badge }) =>
             to ? (

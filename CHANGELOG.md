@@ -1,5 +1,43 @@
 # Changelog
 
+## 25 Nov 2026, ~13:00 IST — DEPLOYED: phone spacing fixes, call → video order; video calls switched ON
+
+- **Phones (reported on iPhone Chrome):**
+  - Chat list: no grey band under the top bar or above the tab bar. The tab bar reports its real height (`--oic-tabbar-h`, `layouts/MobileTabBar.tsx`), and the list fills exactly to it.
+  - Open chat: no empty bands above the header or below the message box in a browser tab. It uses `--sat` / `--sab` (the insets apply only in the installed app) instead of the raw `env(safe-area-inset-*)`, which iPhone browsers report even in a tab.
+- **Chat header:** 📞 audio, then 📹 video, then ⋮ (as asked).
+- **`CHAT_VIDEO` switched ON** in production on request (audit row `FEATURE_CHANGED`).
+- **Tests:**
+  - `room/chat-theme.mjs` on 10 devices, with new gap checks G1 on phones;
+  - `room/browsers.mjs` 8 devices (run in parts; two full runs hit the test machine's limits — caller browser crash / watchdog — not the change);
+  - `room/chat-phone-view.mjs` 4/4.
+- **Deploy:** website only (no API or database change). Backup `deploy_backup-20261125-125238rontend-dist`.
+- **Rollback:**
+  - copy that folder back to `frontenddist`;
+  - to switch video off: Admin → Meeting Features → "Video calls in Chat", or `UPDATE app.FeatureSettings SET IsEnabled = 0 WHERE FeatureKey = 'CHAT_VIDEO'`.
+
+## 25 Nov 2026, 10:39–10:44 IST — DEPLOYED: video calls in Chat, WhatsApp-style chat header, portal and chat themes
+
+- **Video calls in Chat** (switch `CHAT_VIDEO`, deployed **off**; admin turns it on in Admin → Meeting Features → "Video calls in Chat"):
+  - One-to-one and group video calls (up to 10) on the self-hosted LiveKit; no paid or outside service.
+  - Ringing screen: Decline / Audio / Video. Camera on/off, front/back switch on phones, camera choice on computers, draggable self view, large view on computers.
+  - Audio calls can turn the camera on mid-call. History and chat lines say "Video call"; missed-call notices say "Missed video call".
+  - Tokens allow the camera only while `CHAT_VIDEO` is on; a video start while it is off is refused (403).
+- **Chat header like WhatsApp:** only 📹 video, 📞 audio and ⋮. "Contact info" / "Group info" and "Search in chat" moved into the ⋮ menu (tapping the name still opens info). The menu is now opaque.
+- **Settings → Appearance** (also "Theme & appearance" in the profile menu):
+  - Portal theme: Light / Dark / Auto (device setting), accent colour (blue, teal, purple, green, rose, orange).
+  - Chat theme: wallpaper (plain, doodle, sky, mint, sand, lavender, night), my message colour, message text size. Dark chat uses WhatsApp-like night colours.
+  - Saved to the account (`GET/PUT /api/v1/account/appearance`, table `auth.UserAppearance`), so it follows the person to every device; a browser copy opens the page in the right look at once. Sign-in pages and the meeting room keep their own look.
+- **Fix:** the profile-picture list no longer throws when its request is interrupted by a page change (`lib/photos.ts`).
+- **Database:** V035 (`chat.TRN_ChatCall.Media`, `CHAT_VIDEO` off) and V036 (`auth.UserAppearance`), applied alone with `-MigrationsPath`. Rollback scripts: `database/rollback/V035__*.rollback.sql`, `V036__*.rollback.sql`.
+- **Tests:**
+  - `room/chat-video.mjs` (12 device profiles + upgrade, group, history, switch-off) all passing after fixes;
+  - new `room/chat-theme.mjs` 90/90 on 10 devices (Windows Chrome/Edge, MacBook, Android, Android app, iPhone/iPad sizes, Safari engine Mac/iPhone/iPad), including a second device picking up the saved theme;
+  - `room/browsers.mjs` 104/104, `room/chat.mjs` 10/10, `room/chat-premium.mjs` 15/15, `call-speaker` OK;
+  - backend: new `AppearanceTests`, `ChatCallTests` (video), `ChatProfileTests` pass. `AuthApiTests.Login_success…` fails on an older expectation (admins have `recordings.view.all` since V032) — unrelated, not changed.
+- **Deploy:** pre-check 0 live meetings / 0 busy recordings / 0 open calls → backup `deploy_backup-20261125-103939` (api, frontend-dist, git diff/status) + `Oneinsure_v_pre-video-theme-20261125-103939.bak` (copy-only, SQL Server default backup folder) → V035 + V036 → self-contained publish, service swap (4 s down, appsettings kept) → `npm run build`. Health: site 200, API 401 for signed-out requests on `/auth/me` and `/account/appearance`.
+- **Rollback:** stop MeetIQApi, robocopy `_backup-20261125-103939api` back (excluding appsettings), start; copy `frontend-dist` back to `frontenddist`; run the V036 then V035 rollback scripts (or restore the .bak).
+
 ## 24 Nov 2026, 15:21–15:30 IST — DEPLOYED: chat enhancement (approved after screenshot review)
 
 - **Bug fixes:**

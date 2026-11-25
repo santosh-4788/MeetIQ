@@ -166,7 +166,7 @@ ok.group = ok.direct && await tc('CH-06', 'Group: create with two colleagues; me
     }, 'Esha could not open the group', 20_000)
     await send(esha, `Hi team ${tag}`)
     await bodies(hema).filter({ hasText: `Hi team ${tag}` }).waitFor()
-    await hema.getByRole('button', { name: 'Group info' }).click()
+    await hema.getByRole('button', { name: 'More options' }).click(); await hema.getByTestId('chat-menu-info').click()
     const info = hema.getByTestId('chat-info')
     await info.getByText('Group · 3 members').waitFor()
     await info.getByRole('button', { name: `Remove ${THIRD.name}` }).click()

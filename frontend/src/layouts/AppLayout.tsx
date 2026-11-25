@@ -9,6 +9,7 @@ import { ChatProvider } from '../pages/chat/ChatProvider'
 import { loadPhotos } from '../lib/photos'
 import { CallProvider } from '../pages/chat/CallProvider'
 import { ReminderGate } from '../pages/chat/ReminderGate'
+import { useApplyAppearance } from '../lib/appearance'
 
 const COLLAPSE_KEY = 'oic.sidebar.collapsed'
 
@@ -23,6 +24,7 @@ export function AppLayout() {
   const [drawer, setDrawer] = useState(false)
   const { pathname } = useLocation()
   const chatWide = pathname === '/chat'
+  useApplyAppearance() // portal and chat theme chosen in Settings → Appearance (25 Nov 2026)
 
   useEffect(() => setDrawer(false), [pathname])
   useEffect(() => void loadPhotos(), []) // profile pictures for every avatar (24 Nov 2026)

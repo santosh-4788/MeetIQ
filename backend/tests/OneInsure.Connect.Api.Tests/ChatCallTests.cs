@@ -34,6 +34,7 @@ public sealed class ChatCallTests(ApiFixture fx)
         var cache = fx.Factory.Services.GetRequiredService<IMemoryCache>();
         cache.Remove("chat:enabled");
         cache.Remove("chat:calls-enabled");
+        cache.Remove("chat:video-enabled");
     }
 
     /// <summary>No call left open between tests (each test starts from "nobody is in a call").</summary>
@@ -143,6 +144,70 @@ public sealed class ChatCallTests(ApiFixture fx)
         Assert.Contains(fx.LiveKit.Calls, c => c.Method == "DeleteRoom" && c.Body.GetProperty("room").GetString() == room);
         Assert.Equal(1, await Count("SELECT COUNT(*) FROM app.AuditLog WHERE [Action] = 'CHAT_CALL_STARTED' AND EntityId = @id", new { id = callId.ToString() }));
         Assert.Equal(1, await Count("SELECT COUNT(*) FROM app.AuditLog WHERE [Action] = 'CHAT_CALL_ENDED' AND EntityId = @id", new { id = callId.ToString() }));
+    }
+
+    static string[] Sources(JsonElement withConnection) =>
+        Claims(withConnection.GetProperty("connection").GetProperty("token").GetString()!).GetProperty("video").GetProperty("canPublishSources")
+            .EnumerateArray().Select(x => x.GetString()!).ToArray();
+
+    [Fact]
+    public async Task Video_calls_need_the_CHAT_VIDEO_switch_then_tokens_allow_the_camera_and_lines_say_video()
+    {
+        await Reset();
+        await Switch("CHAT_VIDEO", false);
+        var ana = await SignedIn("cana@test.invalid");
+        var ben = await SignedIn("cben@test.invalid");
+        var conv = await Direct(ana, await PersonId(ana, "Ben Chat"));
+        try
+        {
+            // Off (as seeded by V035): no video calls, audio calls keep microphone-only tokens and say "audio".
+            var refused = await ana.PostAsync("/api/v1/chat/calls", new { conversationId = conv, video = true });
+            Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+            Assert.Equal("FEATURE_DISABLED", await Code(refused));
+            Assert.False((await Json(await ana.Http.GetAsync("/api/v1/chat/calls/current"))).GetProperty("video").GetBoolean());
+            var audio = await StartCall(ana, conv);
+            Assert.Equal("AUDIO", audio.GetProperty("call").GetProperty("media").GetString());
+            Assert.Equal(["microphone"], Sources(audio));
+            Assert.Equal(HttpStatusCode.NoContent, (await ana.PostAsync($"/api/v1/chat/calls/{audio.GetProperty("call").GetProperty("id").GetGuid()}/end")).StatusCode);
+
+            // On: a video call rings as a video call; both tokens allow the camera (never screen sharing).
+            await Switch("CHAT_VIDEO", true);
+            Assert.True((await Json(await ana.Http.GetAsync("/api/v1/chat/calls/current"))).GetProperty("video").GetBoolean());
+            var started = await Json(await ana.PostAsync("/api/v1/chat/calls", new { conversationId = conv, video = true }));
+            var callId = started.GetProperty("call").GetProperty("id").GetGuid();
+            Assert.Equal("VIDEO", started.GetProperty("call").GetProperty("media").GetString());
+            Assert.Equal(["camera", "microphone"], Sources(started));
+            var ringing = (await Json(await ben.Http.GetAsync("/api/v1/chat/calls/current"))).GetProperty("calls").EnumerateArray().Single(c => c.GetProperty("id").GetGuid() == callId);
+            Assert.Equal("VIDEO", ringing.GetProperty("media").GetString());
+            var accepted = await Json(await ben.PostAsync($"/api/v1/chat/calls/{callId}/accept"));
+            Assert.Equal(["camera", "microphone"], Sources(accepted));
+            Assert.Equal(HttpStatusCode.NoContent, (await ana.PostAsync($"/api/v1/chat/calls/{callId}/end")).StatusCode);
+            var lines = (await Json(await ana.Http.GetAsync($"/api/v1/chat/conversations/{conv}/messages"))).GetProperty("items").EnumerateArray()
+                .Where(m => m.GetProperty("kind").GetString() == "SYSTEM").Select(m => m.GetProperty("body").GetString()).ToList();
+            Assert.Contains(lines, l => l!.StartsWith("📹 Video call ·"));
+            var history = (await Json(await ben.Http.GetAsync("/api/v1/chat/calls"))).GetProperty("items").EnumerateArray().First(c => c.GetProperty("id").GetGuid() == callId);
+            Assert.Equal("VIDEO", history.GetProperty("media").GetString());
+
+            // An audio call while video is on: still "audio", but the camera may be turned on during the call.
+            var plain = await StartCall(ana, conv);
+            Assert.Equal("AUDIO", plain.GetProperty("call").GetProperty("media").GetString());
+            Assert.Equal(["camera", "microphone"], Sources(plain));
+            var plainId = plain.GetProperty("call").GetProperty("id").GetGuid();
+            Assert.Equal(HttpStatusCode.NoContent, (await ben.PostAsync($"/api/v1/chat/calls/{plainId}/decline")).StatusCode);
+
+            // A declined video call: the line and the missed-call bell say "video".
+            var missed = await Json(await ana.PostAsync("/api/v1/chat/calls", new { conversationId = conv, video = true }));
+            Assert.Equal(HttpStatusCode.NoContent, (await ben.PostAsync($"/api/v1/chat/calls/{missed.GetProperty("call").GetProperty("id").GetGuid()}/decline")).StatusCode);
+            lines = (await Json(await ana.Http.GetAsync($"/api/v1/chat/conversations/{conv}/messages"))).GetProperty("items").EnumerateArray()
+                .Where(m => m.GetProperty("kind").GetString() == "SYSTEM").Select(m => m.GetProperty("body").GetString()).ToList();
+            Assert.Contains(lines, l => l == "📹 Video call from Ana Chat declined");
+            Assert.Equal(1, await Count("SELECT COUNT(*) FROM chat.TRN_ChatCall WHERE PublicId = @callId AND Media = 'VIDEO'", new { callId }));
+        }
+        finally
+        {
+            await Switch("CHAT_VIDEO", false);
+            await Reset();
+        }
     }
 
     [Fact]

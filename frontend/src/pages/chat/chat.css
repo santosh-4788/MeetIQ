@@ -15,6 +15,15 @@
     height: calc(100dvh - 4rem - 1.5rem - 5.5rem - var(--sab));
   }
 }
+/* 25 Nov 2026 (iPhone Chrome / Safari): the chat list fills exactly the space between the top bar and the bottom tab bar.
+   It used to keep the page's top padding (a grey band under the top bar) and a fixed 5.5rem allowance for the tab bar,
+   which is shorter on most phones (a grey band above it). The tab bar reports its real height (--oic-tabbar-h). */
+@media (max-width: 767px) {
+  .oic-main-chat { padding-top: 0 !important; padding-bottom: 0 !important; }
+  .oic-main-chat .oic-chat:not(.oic-chat-full) {
+    height: calc(100dvh - 4rem - var(--sat) - var(--oic-tabbar-h, calc(5.5rem + var(--sab))));
+  }
+}
 /* Phones, conversation open (useFullScreenChat): full screen above the keyboard, over the header and tab bar.
    Below the drawer (z-50), sheets (z-58) and call screens (z-66+). */
 .oic-chat.oic-chat-full {
@@ -29,8 +38,12 @@
   border-radius: 0;
   box-shadow: none;
   z-index: 45;
-  padding-top: env(safe-area-inset-top);
-  padding-bottom: var(--chat-sab, env(safe-area-inset-bottom));
+  bottom: auto;
+  /* --sat / --sab (theme.css): the iPhone notch / home-indicator insets only in the installed app. In a browser tab the
+     browser bars already cover them; iPhone Chrome and Safari still report insets there, which left empty bands above
+     the chat header and below the message box (25 Nov 2026). */
+  padding-top: var(--sat);
+  padding-bottom: var(--chat-sab, var(--sab));
 }
 html.oic-chat-locked,
 html.oic-chat-locked body {
@@ -181,7 +194,7 @@ html.oic-chat-locked body {
 @media (min-width: 768px) {
   .ios-bubble { font-size: 15px; line-height: 20px; }
 }
-.ios-bubble-out { background: var(--ios-blue); color: #fff; }
+.ios-bubble-out { background: var(--ios-bubble-out, var(--ios-blue)); color: #fff; }
 .ios-bubble-in { background: var(--ios-bubble-in); color: var(--ios-label); }
 .ios-bubble-out.ios-tail::before,
 .ios-bubble-in.ios-tail::before {
@@ -200,7 +213,7 @@ html.oic-chat-locked body {
   height: 20px;
   background: var(--ios-bg);
 }
-.ios-bubble-out.ios-tail::before { right: -7px; background: var(--ios-blue); border-bottom-left-radius: 16px 14px; }
+.ios-bubble-out.ios-tail::before { right: -7px; background: var(--ios-bubble-out, var(--ios-blue)); border-bottom-left-radius: 16px 14px; }
 .ios-bubble-out.ios-tail::after { right: -10px; border-bottom-left-radius: 10px; }
 .ios-bubble-in.ios-tail::before { left: -7px; background: var(--ios-bubble-in); border-bottom-right-radius: 16px 14px; }
 .ios-bubble-in.ios-tail::after { left: -10px; border-bottom-right-radius: 10px; }
@@ -289,7 +302,7 @@ html.oic-chat-locked body {
 .ios-menu {
   overflow: hidden;
   border-radius: 13px;
-  background: rgb(250 250 250 / 0.92);
+  background: rgb(250 250 250 / 0.98);
   -webkit-backdrop-filter: saturate(180%) blur(24px);
   backdrop-filter: saturate(180%) blur(24px);
   box-shadow: 0 12px 40px rgb(0 0 0 / 0.18), 0 0 0 0.5px rgb(0 0 0 / 0.08);

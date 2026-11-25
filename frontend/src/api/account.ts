@@ -17,3 +17,10 @@ export const accountApi = {
   sessions: () => http<SessionInfo[]>('/account/sessions'),
   revokeSession: (id: string) => http<void>(`/account/sessions/${encodeURIComponent(id)}/revoke`, { method: 'POST' }),
 }
+
+/** Portal and chat theme saved to the account (V036); undefined when the person has never changed it. */
+export type AppearanceDto = { mode: string; accent: string; wallpaper: string; bubble: string; text: string }
+export const appearanceApi = {
+  get: () => http<AppearanceDto | undefined>('/account/appearance'),
+  save: (a: AppearanceDto) => http<AppearanceDto>('/account/appearance', { method: 'PUT', body: a }),
+}

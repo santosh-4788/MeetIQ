@@ -1,6 +1,6 @@
 import { http } from './http'
 
-// Chat audio calls (Phase 3, V029). Audio only, on our own LiveKit server; never recorded.
+// Chat calls (Phase 3, V029; video V035): audio and video on our own LiveKit server; never recorded.
 
 export type CallStatus = 'RINGING' | 'ACTIVE' | 'ENDED' | 'MISSED' | 'DECLINED' | 'FAILED'
 export type CallPartState = 'RINGING' | 'ACCEPTED' | 'DECLINED' | 'MISSED' | 'BUSY' | 'LEFT' | 'CANCELLED'
@@ -19,6 +19,8 @@ export type CallParticipant = {
 export type Call = {
   id: string
   type: 'DIRECT' | 'GROUP'
+  /** How the call was started (V035). Older API builds send nothing: treat as audio. */
+  media?: 'AUDIO' | 'VIDEO'
   status: CallStatus
   conversationId: string | null
   conversationType: 'DIRECT' | 'GROUP'
@@ -36,14 +38,14 @@ export type CallConnection = { url: string; token: string; identity: string; exp
 export type CallWithConnection = { call: Call; connection: CallConnection | null }
 
 export const callsApi = {
-  current: () => http<{ enabled: boolean; maxParticipants: number; calls?: Call[] }>('/chat/calls/current'),
+  current: () => http<{ enabled: boolean; video?: boolean; maxParticipants: number; calls?: Call[] }>('/chat/calls/current'),
   history: (p: { beforeId?: string; search?: string } = {}) => {
     const s = new URLSearchParams()
     if (p.beforeId) s.set('beforeId', p.beforeId)
     if (p.search) s.set('search', p.search)
     return http<{ items: Call[]; hasMore: boolean }>(`/chat/calls${s.toString() ? `?${s}` : ''}`)
   },
-  start: (conversationId: string) => http<CallWithConnection>('/chat/calls', { method: 'POST', body: { conversationId } }),
+  start: (conversationId: string, video = false) => http<CallWithConnection>('/chat/calls', { method: 'POST', body: { conversationId, video } }),
   accept: (id: string) => http<CallWithConnection>(`/chat/calls/${id}/accept`, { method: 'POST', body: {} }),
   decline: (id: string) => http<void>(`/chat/calls/${id}/decline`, { method: 'POST', body: {} }),
   leave: (id: string) => http<void>(`/chat/calls/${id}/leave`, { method: 'POST', body: {} }),

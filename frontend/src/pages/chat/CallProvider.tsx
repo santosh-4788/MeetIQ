@@ -1,5 +1,5 @@
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import type { Room as LkRoom } from 'livekit-client'
+import type { LocalVideoTrack, Room as LkRoom, VideoTrack } from 'livekit-client'
 import { callsApi, resolveCallUrl, type Call, type CallConnection } from '../../api/calls'
 import { notifyNotificationsChanged } from '../../api/notifications'
 import { errorMessage } from '../../api/types'
@@ -14,6 +14,8 @@ const CallOverlay = lazy(() => import('./CallOverlay').then((m) => ({ default: m
 // only when a call actually connects. Ringing reaches every open tab; answering in one stops the ringing in the others.
 
 export type CallPhase = 'calling' | 'connecting' | 'connected' | 'reconnecting' | 'ended'
+/** A camera picture in the call (V035): mine (local) or a colleague's. `id` is the user id without dashes. */
+export type VideoFeed = { key: string; id: string; local: boolean; track: VideoTrack }
 export type ActiveCall = {
   call: Call
   phase: CallPhase
@@ -23,31 +25,50 @@ export type ActiveCall = {
   connectedAt: number | null
   micError: string | null
   endedText: string | null
+  /** My camera is on. */
+  camera: boolean
+  /** Phones: which camera ('user' = front, mirrored). */
+  facing: 'user' | 'environment'
+  cameraError: string | null
+  videos: VideoFeed[]
 }
 
 type CallsContextValue = {
   enabled: boolean
+  /** Video calls allowed (CHAT_VIDEO, V035). */
+  video: boolean
   maxParticipants: number
   active: ActiveCall | null
   incoming: Call[]
   /** A call I am in that is connected in another tab or window (offer "Join here"). */
   elsewhere: Call | null
-  start: (conversationId: string) => void
-  accept: (callId: string) => void
+  start: (conversationId: string, video?: boolean) => void
+  accept: (callId: string, video?: boolean) => void
   decline: (callId: string) => void
   hangUp: () => void
   endForAll: () => void
   toggleMute: () => void
+  toggleCamera: () => void
+  flipCamera: () => void
   invite: (userIds: string[]) => Promise<void>
-  devices: () => Promise<{ inputs: MediaDeviceInfo[]; outputs: MediaDeviceInfo[]; input: string; output: string }>
+  devices: () => Promise<{ inputs: MediaDeviceInfo[]; outputs: MediaDeviceInfo[]; cameras: MediaDeviceInfo[]; input: string; output: string; camera: string }>
   setInput: (deviceId: string) => void
   setOutput: (deviceId: string) => void
+  setCamera: (deviceId: string) => void
   joinHere: () => void
 }
 
 const CallsContext = createContext<CallsContextValue | null>(null)
 const MIC_KEY = 'oic.call.mic'
 const SPEAKER_KEY = 'oic.call.speaker'
+const CAMERA_KEY = 'oic.call.camera'
+/** Phones and tablets choose front / back camera; computers a camera by name. */
+const touchDevice = () => /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && !/Chrome\/|Edg\/|Firefox\//.test(navigator.userAgent) && navigator.maxTouchPoints > 1)
+const cameraMessage = (e: unknown) =>
+  e instanceof Error && /denied|NotAllowed|Permission/i.test(`${e.name} ${e.message}`) ? 'Camera blocked: allow the camera for this site to be seen.'
+    : e instanceof Error && /NotFound|Requested device not found|DevicesNotFound/i.test(`${e.name} ${e.message}`) ? 'No camera was found on this device.'
+      : e instanceof Error && /NotReadable|in use|Could not start/i.test(`${e.name} ${e.message}`) ? 'The camera is being used by another app. Close it and try again.'
+        : 'Your camera could not be started.'
 
 const read = (k: string) => {
   try {
@@ -119,6 +140,7 @@ export function CallProvider({ children }: { children: ReactNode }) {
   const chat = useChat()
   const toast = useToast()
   const [enabled, setEnabled] = useState(false)
+  const [videoOn, setVideoOn] = useState(false)
   const [maxParticipants, setMax] = useState(10)
   const [active, setActive] = useState<ActiveCall | null>(null)
   const [incoming, setIncoming] = useState<Call[]>([])
@@ -141,6 +163,7 @@ export function CallProvider({ children }: { children: ReactNode }) {
     callsApi.current().then(
       (r) => {
         setEnabled(r.enabled)
+        setVideoOn(!!r.video)
         setMax(r.maxParticipants)
         if (!r.enabled || !meId) return
         const mine = (c: Call) => c.participants.find((p) => p.id === meId)
@@ -173,25 +196,69 @@ export function CallProvider({ children }: { children: ReactNode }) {
       disconnectRoom()
       tone.stop()
       // The first reason wins (a late status update must not replace "declined" / "busy" with "you left").
-      setActive((a) => (a ? { ...a, phase: 'ended', endedText: a.phase === 'ended' && a.endedText ? a.endedText : text } : a))
+      setActive((a) => (a ? { ...a, phase: 'ended', camera: false, videos: [], endedText: a.phase === 'ended' && a.endedText ? a.endedText : text } : a))
       window.setTimeout(() => setActive((a) => (a?.phase === 'ended' ? null : a)), 2600)
     },
     [disconnectRoom, tone],
   )
 
+  // The camera pictures in the call, rebuilt from the room after every track change (V035).
+  const refreshVideos = useRef<() => void>(() => {})
+
+  /** Turns my camera on: front / back camera on phones, the remembered camera on computers. Audio keeps going if it fails. */
+  const startCamera = useCallback(async (r: LkRoom) => {
+    const lk = await import('livekit-client')
+    const resolution = lk.VideoPresets.h720.resolution
+    const saved = read(CAMERA_KEY)
+    const facing = activeRef.current?.facing ?? 'user'
+    const opts = touchDevice() ? { facingMode: facing, resolution } : { deviceId: saved || undefined, resolution }
+    try {
+      try {
+        await r.localParticipant.setCameraEnabled(true, opts)
+      } catch (e) {
+        // A remembered camera that was unplugged: try the default one before giving up.
+        if (!saved || touchDevice()) throw e
+        write(CAMERA_KEY, '')
+        await r.localParticipant.setCameraEnabled(true, { resolution })
+      }
+      if (room.current !== r) return
+      setActive((a) => (a && a.phase !== 'ended' ? { ...a, camera: true, cameraError: null } : a))
+    } catch (e) {
+      if (room.current !== r) return
+      setActive((a) => (a && a.phase !== 'ended' ? { ...a, camera: false, cameraError: cameraMessage(e) } : a))
+    }
+    refreshVideos.current()
+  }, [])
+
   const connect = useCallback(
-    async (conn: CallConnection) => {
+    async (conn: CallConnection, wantVideo: boolean) => {
       const lk = await import('livekit-client')
       const mic = read(MIC_KEY)
       const r = new lk.Room({
-        adaptiveStream: false,
-        dynacast: false,
+        // Video (V035): each colleague's picture is fetched only at the size it is shown, and simulcast lets weak
+        // connections receive a lower quality instead of freezing. Audio-only calls are unaffected.
+        adaptiveStream: true,
+        dynacast: true,
         audioCaptureDefaults: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, ...(mic ? { deviceId: mic } : {}) },
-        publishDefaults: { dtx: true, red: true },
+        videoCaptureDefaults: { resolution: lk.VideoPresets.h720.resolution },
+        publishDefaults: { dtx: true, red: true, simulcast: true, videoCodec: 'vp8' },
       })
       room.current = r
       const box = audioBox.current
+      const refresh = () => {
+        if (room.current !== r) return
+        const feeds: VideoFeed[] = []
+        const mine = r.localParticipant.getTrackPublication(lk.Track.Source.Camera)
+        if (mine?.track && !mine.isMuted) feeds.push({ key: `local-${mine.trackSid}`, id: userOf(r.localParticipant.identity), local: true, track: mine.track as VideoTrack })
+        r.remoteParticipants.forEach((p) => {
+          const pub = p.getTrackPublication(lk.Track.Source.Camera)
+          if (pub?.track && pub.isSubscribed && !pub.isMuted) feeds.push({ key: pub.trackSid, id: userOf(p.identity), local: false, track: pub.track as VideoTrack })
+        })
+        setActive((a) => (a && a.phase !== 'ended' ? { ...a, videos: feeds, camera: r.localParticipant.isCameraEnabled } : a))
+      }
+      refreshVideos.current = refresh
       r.on(lk.RoomEvent.TrackSubscribed, (track) => {
+        if (track.kind === 'video') return refresh()
         if (track.kind !== 'audio' || !box) return
         const el = track.attach() as HTMLAudioElement
         const speaker = read(SPEAKER_KEY)
@@ -199,7 +266,15 @@ export function CallProvider({ children }: { children: ReactNode }) {
         if (speaker && sink.setSinkId) void sink.setSinkId(speaker).catch(() => {})
         box.appendChild(el)
       })
-      r.on(lk.RoomEvent.TrackUnsubscribed, (track) => track.detach().forEach((el) => el.remove()))
+      r.on(lk.RoomEvent.TrackUnsubscribed, (track) => {
+        if (track.kind === 'video') return refresh()
+        track.detach().forEach((el) => el.remove())
+      })
+      r.on(lk.RoomEvent.TrackMuted, refresh)
+      r.on(lk.RoomEvent.TrackUnmuted, refresh)
+      r.on(lk.RoomEvent.LocalTrackPublished, refresh)
+      r.on(lk.RoomEvent.LocalTrackUnpublished, refresh)
+      r.on(lk.RoomEvent.ParticipantDisconnected, refresh)
       r.on(lk.RoomEvent.ActiveSpeakersChanged, (speakers) =>
         setActive((a) => (a ? { ...a, speaking: speakers.map((s) => userOf(s.identity)) } : a)),
       )
@@ -241,8 +316,10 @@ export function CallProvider({ children }: { children: ReactNode }) {
         setActive((a) => (a && a.phase !== 'ended' ? { ...a, muted: true, micError: e instanceof Error && /denied|NotAllowed/i.test(`${e.name} ${e.message}`) ? 'Microphone blocked: allow it in the browser to be heard.' : 'Your microphone could not be started.' } : a))
       }
       void r.startAudio().catch(() => {})
+      if (wantVideo && room.current === r) await startCamera(r)
+      refresh()
     },
-    [finish],
+    [finish, startCamera],
   )
 
   const askNotifications = () => {
@@ -254,22 +331,27 @@ export function CallProvider({ children }: { children: ReactNode }) {
   }
 
   const begin = useCallback(
-    async (call: Call, conn: CallConnection | null) => {
+    async (call: Call, conn: CallConnection | null, wantVideo = false) => {
       setElsewhere(null)
       call = endedCalls.current.get(call.id) ?? call
       const ended = call.status !== 'RINGING' && call.status !== 'ACTIVE'
-      setActive({ call, phase: ended ? 'ended' : call.status === 'RINGING' ? 'calling' : 'connecting', muted: false, speaking: [], quality: null, connectedAt: null, micError: null, endedText: ended ? endText(call, meId) : null })
+      setActive({
+        call, phase: ended ? 'ended' : call.status === 'RINGING' ? 'calling' : 'connecting', muted: false, speaking: [], quality: null, connectedAt: null, micError: null,
+        endedText: ended ? endText(call, meId) : null, camera: false, facing: 'user', cameraError: null, videos: [],
+      })
       if (ended || !conn) {
         window.setTimeout(() => setActive((a) => (a?.call.id === call.id && a.phase === 'ended' ? null : a)), 3000)
         return
       }
       try {
-        await connect(conn)
+        await connect(conn, wantVideo)
         const late = endedCalls.current.get(call.id)
         if (late && finishedId.current !== call.id) finish(endText(late, meId))
       } catch (e) {
         if (finishedId.current === call.id) return // the call ended while connecting: not an error
-        toast.error(errorMessage(e, 'The call could not be connected. Check your network and try again.'))
+        // LiveKit's own wording for a browser without WebRTC is technical: say it plainly.
+        const unsupported = e instanceof Error && /not.*supported on this browser|webRTC/i.test(e.message)
+        toast.error(unsupported ? 'This browser cannot make calls. Update it, or use Chrome, Edge or Safari.' : errorMessage(e, 'The call could not be connected. Check your network and try again.'))
         void callsApi.leave(call.id).catch(() => {})
         finish('The call could not be connected.')
       }
@@ -278,19 +360,19 @@ export function CallProvider({ children }: { children: ReactNode }) {
   )
 
   const start = useCallback(
-    (conversationId: string) => {
+    (conversationId: string, video = false) => {
       if (activeRef.current) {
         toast.error('You are already in a call.')
         return
       }
       askNotifications()
-      callsApi.start(conversationId).then((r) => void begin(r.call, r.connection), (e) => toast.error(errorMessage(e, 'The call could not be started.')))
+      callsApi.start(conversationId, video).then((r) => void begin(r.call, r.connection, video), (e) => toast.error(errorMessage(e, 'The call could not be started.')))
     },
     [begin, toast],
   )
 
   const accept = useCallback(
-    (callId: string) => {
+    (callId: string, video = false) => {
       tone.stop()
       setIncoming((list) => list.filter((c) => c.id !== callId))
       if (activeRef.current && activeRef.current.call.id !== callId) {
@@ -298,7 +380,7 @@ export function CallProvider({ children }: { children: ReactNode }) {
         return
       }
       askNotifications()
-      callsApi.accept(callId).then((r) => void begin(r.call, r.connection), (e) => toast.error(errorMessage(e, 'The call could not be answered.')))
+      callsApi.accept(callId).then((r) => void begin(r.call, r.connection, video), (e) => toast.error(errorMessage(e, 'The call could not be answered.')))
     },
     [begin, toast, tone],
   )
@@ -336,6 +418,38 @@ export function CallProvider({ children }: { children: ReactNode }) {
     )
   }, [])
 
+  const toggleCamera = useCallback(() => {
+    const r = room.current
+    if (!r) return
+    if (r.localParticipant.isCameraEnabled)
+      void r.localParticipant.setCameraEnabled(false).then(
+        () => refreshVideos.current(),
+        () => refreshVideos.current(),
+      )
+    else void startCamera(r)
+  }, [startCamera])
+
+  /** Phones: front ↔ back camera, without dropping the picture. */
+  const flipCamera = useCallback(() => {
+    const r = room.current
+    const a = activeRef.current
+    if (!r || !a) return
+    const next = a.facing === 'user' ? 'environment' : 'user'
+    setActive((x) => (x ? { ...x, facing: next } : x))
+    void import('livekit-client').then(async (lk) => {
+      const pub = r.localParticipant.getTrackPublication(lk.Track.Source.Camera)
+      const track = pub?.track as LocalVideoTrack | undefined
+      if (!track || pub?.isMuted) return
+      try {
+        await track.restartTrack({ facingMode: next, resolution: lk.VideoPresets.h720.resolution })
+      } catch {
+        toast.error('The other camera could not be used.')
+        setActive((x) => (x ? { ...x, facing: a.facing } : x))
+      }
+      refreshVideos.current()
+    })
+  }, [toast])
+
   const invite = useCallback(async (userIds: string[]) => {
     const a = activeRef.current
     if (!a) return
@@ -345,9 +459,20 @@ export function CallProvider({ children }: { children: ReactNode }) {
 
   const devices = useCallback(async () => {
     const lk = await import('livekit-client')
-    const [inputs, outputs] = await Promise.all([lk.Room.getLocalDevices('audioinput').catch(() => []), lk.Room.getLocalDevices('audiooutput').catch(() => [])])
-    return { inputs, outputs, input: read(MIC_KEY), output: read(SPEAKER_KEY) }
-  }, [])
+    const [inputs, outputs, cameras] = await Promise.all([
+      lk.Room.getLocalDevices('audioinput').catch(() => []),
+      lk.Room.getLocalDevices('audiooutput').catch(() => []),
+      // Asking for cameras would prompt for camera permission: only when this call may use the camera.
+      videoOn ? lk.Room.getLocalDevices('videoinput', false).catch(() => []) : Promise.resolve([] as MediaDeviceInfo[]),
+    ])
+    return { inputs, outputs, cameras, input: read(MIC_KEY), output: read(SPEAKER_KEY), camera: read(CAMERA_KEY) }
+  }, [videoOn])
+
+  const setCamera = useCallback((deviceId: string) => {
+    write(CAMERA_KEY, deviceId)
+    const r = room.current
+    if (r?.localParticipant.isCameraEnabled) void r.switchActiveDevice('videoinput', deviceId).catch(() => toast.error('That camera could not be used.'))
+  }, [toast])
 
   const setInput = useCallback((deviceId: string) => {
     write(MIC_KEY, deviceId)
@@ -381,8 +506,9 @@ export function CallProvider({ children }: { children: ReactNode }) {
         if (mine(c)?.state !== 'RINGING' || activeRef.current?.call.id === c.id) return
         setIncoming((list) => [c, ...list.filter((x) => x.id !== c.id)])
         try {
-          const title = `Incoming call from ${c.startedBy?.name ?? 'a colleague'}`
-          const body = c.title ? `Group audio call · ${c.title}` : 'Audio call'
+          const video = c.media === 'VIDEO'
+          const title = `Incoming ${video ? 'video ' : ''}call from ${c.startedBy?.name ?? 'a colleague'}`
+          const body = c.title ? `Group ${video ? 'video' : 'audio'} call · ${c.title}` : video ? 'Video call' : 'Audio call'
           // Android app (1.2.0+) in the background: a phone notification that opens the app on the call (23 Nov 2026).
           if (document.visibilityState !== 'visible' && appNotify(title, body, '/chat', `call-${c.id}`)) return
           if (document.visibilityState !== 'visible' && 'Notification' in window && Notification.permission === 'granted') {
@@ -478,8 +604,11 @@ export function CallProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const value = useMemo<CallsContextValue>(
-    () => ({ enabled: enabled && chat.enabled, maxParticipants, active, incoming, elsewhere, start, accept, decline, hangUp, endForAll, toggleMute, invite, devices, setInput, setOutput, joinHere }),
-    [enabled, chat.enabled, maxParticipants, active, incoming, elsewhere, start, accept, decline, hangUp, endForAll, toggleMute, invite, devices, setInput, setOutput, joinHere],
+    () => ({
+      enabled: enabled && chat.enabled, video: videoOn && enabled && chat.enabled, maxParticipants, active, incoming, elsewhere, start, accept, decline, hangUp, endForAll,
+      toggleMute, toggleCamera, flipCamera, invite, devices, setInput, setOutput, setCamera, joinHere,
+    }),
+    [enabled, videoOn, chat.enabled, maxParticipants, active, incoming, elsewhere, start, accept, decline, hangUp, endForAll, toggleMute, toggleCamera, flipCamera, invite, devices, setInput, setOutput, setCamera, joinHere],
   )
 
   return (
@@ -510,6 +639,7 @@ export const matchesIdentity = sameUser
 
 const OFF: CallsContextValue = {
   enabled: false,
+  video: false,
   maxParticipants: 10,
   active: null,
   incoming: [],
@@ -520,10 +650,13 @@ const OFF: CallsContextValue = {
   hangUp: () => {},
   endForAll: () => {},
   toggleMute: () => {},
+  toggleCamera: () => {},
+  flipCamera: () => {},
   invite: async () => {},
-  devices: async () => ({ inputs: [], outputs: [], input: '', output: '' }),
+  devices: async () => ({ inputs: [], outputs: [], cameras: [], input: '', output: '', camera: '' }),
   setInput: () => {},
   setOutput: () => {},
+  setCamera: () => {},
   joinHere: () => {},
 }
 

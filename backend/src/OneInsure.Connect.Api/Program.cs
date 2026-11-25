@@ -202,6 +202,7 @@ api.MapAuthEndpoints();
 api.MapDailyLogoutEndpoints();
 api.MapAccountEndpoints();
 api.MapProfilePhotoEndpoints();
+api.MapAppearanceEndpoints(); // portal and chat theme per user (V036, 25 Nov 2026)
 api.MapOrgEndpoints();
 api.MapEmployeeEndpoints();
 api.MapUserAdminEndpoints();

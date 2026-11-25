@@ -2,7 +2,7 @@ import { createPortal } from 'react-dom'
 import { Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode, type Ref, type RefObject } from 'react'
 import {
   Archive, ArchiveRestore, ArrowDown, ArrowUp, Ban, Bell, BellOff, Check, CheckCheck, Clock, Copy, CornerUpLeft, Download, ExternalLink, File as FileIcon, FileSpreadsheet,
-  ChevronLeft, FileText, Forward, Image as ImageIcon, Info, ListTodo, LoaderCircle, MailWarning, MoreHorizontal, Paperclip, Pencil, Phone, Pin, PinOff, Plus, Presentation, RotateCw, Search,
+  ChevronLeft, FileText, Forward, Image as ImageIcon, Info, ListTodo, LoaderCircle, MailWarning, MoreVertical, Paperclip, Pencil, Phone, Pin, PinOff, Plus, Presentation, RotateCw, Search,
   ShieldAlert, Smile, SmilePlus, Star, StarOff, Trash2, X, CalendarClock, Clock3, Video,
 } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
@@ -703,16 +703,22 @@ export function ConversationView({
               <Phone className="size-[21px]" strokeWidth={1.9} />
             </HeaderButton>
           )}
-          {!phone && <HeaderButton label="Search in this chat" onClick={() => setShowSearch((v) => !v)} active={showSearch}><Search className="size-[21px]" strokeWidth={1.9} /></HeaderButton>}
-          <HeaderButton label={showInfo ? 'Hide info' : conversation.type === 'GROUP' ? 'Group info' : 'Contact info'} onClick={() => setShowInfo((v) => !v)} active={showInfo}><Info className="size-[21px]" strokeWidth={1.9} /></HeaderButton>
+          {calls.video && canSend && (
+            <HeaderButton label={conversation.type === 'GROUP' ? 'Start a group video call' : 'Video call'} onClick={() => calls.start(id, true)} disabled={!!calls.active} testId="chat-video-call">
+              <Video className="size-[22px]" strokeWidth={1.9} />
+            </HeaderButton>
+          )}
+          {/* 25 Nov 2026: the header keeps only audio call, video call (after audio, as asked) and the ⋮ menu; contact / group info
+              and search moved into the menu (tapping the name still opens the info panel). */}
           <div className="relative">
-            <HeaderButton label="More options" onClick={() => setMenuOpen((v) => !v)} active={menuOpen}><MoreHorizontal className="size-[22px]" strokeWidth={1.9} /></HeaderButton>
+            <HeaderButton label="More options" onClick={() => setMenuOpen((v) => !v)} active={menuOpen} testId="chat-more"><MoreVertical className="size-[22px]" strokeWidth={1.9} /></HeaderButton>
             {menuOpen && (
               <ConversationMenu
                 c={conversation}
                 onClose={() => setMenuOpen(false)}
                 onLeaveView={onBack}
-                onSearch={phone ? () => setShowSearch(true) : undefined}
+                info={{ open: showInfo, toggle: () => setShowInfo((v) => !v) }}
+                onSearch={() => setShowSearch(true)}
                 onMeeting={canMeet && canSend ? () => void startMeeting() : undefined}
                 onFollowUp={tasksOn ? () => setFollowUp({ kind: 'conversation', conversationId: id, title: conversation.name }) : undefined}
                 favourite={advancedOn && conversation.type === 'DIRECT' && onToggleFavourite ? { on: isFavourite, toggle: onToggleFavourite } : undefined}
@@ -732,7 +738,7 @@ export function ConversationView({
         {advancedOn && <PinnedBar conversationId={id} onJump={(seq) => void jumpTo(seq)} canUnpin={(p: PinItem) => p.pinnedBy.id === meId || conversation.type === 'DIRECT' || conversation.role === 'ADMIN'} />}
 
         {/* Messages */}
-        <div ref={scroller} onScroll={onScroll} className="flex-1 overflow-x-hidden overflow-y-auto px-3 py-3 scrollbar-thin [overflow-anchor:none] sm:px-6" data-testid="chat-messages" role="log" aria-live="polite" aria-relevant="additions">
+        <div ref={scroller} onScroll={onScroll} className="oic-chat-wall flex-1 overflow-x-hidden overflow-y-auto px-3 py-3 scrollbar-thin [overflow-anchor:none] sm:px-6" data-testid="chat-messages" role="log" aria-live="polite" aria-relevant="additions">
           {loading && (
             <div className="flex h-full items-center justify-center text-ink-muted">
               <LoaderCircle className="size-6 animate-spin" aria-label="Loading messages" />
@@ -1031,9 +1037,9 @@ export function ConversationView({
   )
 }
 
-function HeaderButton({ label, onClick, active, disabled, children }: { label: string; onClick: () => void; active?: boolean; disabled?: boolean; children: ReactNode }) {
+function HeaderButton({ label, onClick, active, disabled, testId, children }: { label: string; onClick: () => void; active?: boolean; disabled?: boolean; testId?: string; children: ReactNode }) {
   return (
-    <button type="button" onClick={onClick} disabled={disabled} aria-label={label} title={label} aria-pressed={active} className="ios-icon-btn size-10 shrink-0" data-testid={label === 'Audio call' || label.startsWith('Start a group') ? 'chat-call' : undefined}>
+    <button type="button" onClick={onClick} disabled={disabled} aria-label={label} title={label} aria-pressed={active} className="ios-icon-btn size-10 shrink-0" data-testid={testId ?? (label === 'Audio call' || label.startsWith('Start a group audio') ? 'chat-call' : undefined)}>
       {children}
     </button>
   )
@@ -1501,10 +1507,11 @@ function InChatSearch({ conversationId, onPick, onClose }: { conversationId: str
   )
 }
 
-function ConversationMenu({ c, onClose, onLeaveView, onSearch, onFollowUp, favourite, onScheduled, onMeeting }: {
+function ConversationMenu({ c, onClose, onLeaveView, info, onSearch, onFollowUp, favourite, onScheduled, onMeeting }: {
   c: Conversation
   onClose: () => void
   onLeaveView: () => void
+  info: { open: boolean; toggle: () => void }
   onSearch?: () => void
   onFollowUp?: () => void
   favourite?: { on: boolean; toggle: () => void }
@@ -1530,6 +1537,9 @@ function ConversationMenu({ c, onClose, onLeaveView, onSearch, onFollowUp, favou
   const icon = 'size-[18px] shrink-0 text-[var(--ios-label)]'
   return (
     <div ref={ref} role="menu" className="ios-menu absolute top-11 right-0 z-30 w-64" data-testid="chat-menu">
+      <button role="menuitem" type="button" className="ios-menu-item" onClick={() => (onClose(), info.toggle())} data-testid="chat-menu-info">
+        {info.open ? 'Hide info' : c.type === 'GROUP' ? 'Group info' : 'Contact info'} <Info className={icon} />
+      </button>
       {onSearch && (
         <button role="menuitem" type="button" className="ios-menu-item" onClick={() => (onClose(), onSearch())}>
           Search in chat <Search className={icon} />

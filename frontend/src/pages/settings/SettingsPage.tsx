@@ -17,6 +17,7 @@ import { useToast } from '../../components/ui/Toast'
 import { DEFAULT_TIME_ZONE } from '../../config'
 import { formatDate, formatDateTime } from '../../lib/format'
 import { useLoader } from '../../lib/useLoader'
+import { AppearanceCard } from './AppearanceCard'
 import { AvailabilityCard } from './AvailabilityCard'
 
 const stagger = {
@@ -28,13 +29,14 @@ export function SettingsPage() {
   const { can } = useAuth()
   return (
     <div className="flex flex-col gap-5">
-      <PageHeader title="Settings" description="Your profile, sign-in security and availability." />
+      <PageHeader title="Settings" description="Your profile, appearance, sign-in security and availability." />
       <motion.div variants={stagger.container} initial="initial" animate="animate" className="grid grid-cols-1 gap-5 xl:grid-cols-3">
         <motion.div variants={stagger.item} className="flex flex-col gap-5">
           <ProfileCard />
           <PasswordCard />
         </motion.div>
         <motion.div variants={stagger.item} className="flex flex-col gap-5 xl:col-span-2">
+          <AppearanceCard />
           <TwoFactorCard />
           <SessionsCard />
           {can('calendar.view') && <AvailabilityCard />}

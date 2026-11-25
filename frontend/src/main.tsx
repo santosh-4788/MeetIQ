@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { BrowserRouter } from 'react-router-dom'
 import '@fontsource-variable/inter'
 import './styles/theme.css'
+import './styles/appearance.css'
 import App from './App'
 import { ErrorBoundary, reloadOnceForChunkError } from './components/ErrorBoundary'
 

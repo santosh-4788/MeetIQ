@@ -30,7 +30,7 @@ export function useFullScreenChat(open: boolean) {
       root.style.setProperty('--vvh', `${Math.round(h)}px`)
       root.style.setProperty('--vvt', `${Math.round(top)}px`)
       // Keyboard open: no home-indicator gap under the message box.
-      root.style.setProperty('--chat-sab', window.innerHeight - h > 120 ? '0px' : 'env(safe-area-inset-bottom)')
+      root.style.setProperty('--chat-sab', window.innerHeight - h > 120 ? '0px' : 'var(--sab)') // --sab: 0 in a browser tab, the real inset only in the installed app
     }
     update()
     root.classList.add('oic-chat-locked')

@@ -17,10 +17,14 @@ namespace OneInsure.Connect.Api.Chat;
 /// Busy people (in another call or a live meeting) are not rung. Calls are never recorded; only metadata is kept.
 /// The meeting code is not touched: who is connected comes from LiveKit's participant list (ChatCallWorker, every 5 s),
 /// not from the meeting webhook.
+/// Video calls (V035, switch CHAT_VIDEO, 24 Nov 2026): same rooms and rules; while CHAT_VIDEO is on, tokens also allow the camera
+/// (so an audio call can turn into a video call), and a call can be started as a video call (chat.TRN_ChatCall.Media = 'VIDEO').
+/// With CHAT_VIDEO off the video server refuses any camera track, exactly as before.
 /// </summary>
 public static class ChatCallEndpoints
 {
     public const string FeatureKey = "CHAT_CALLS";
+    public const string VideoFeatureKey = RoomFeatureEndpoints.Keys.ChatVideo;
     public const string RoomPrefix = "oic_call_";
     public const string StartRateLimit = ChatEndpoints.SendRateLimit;
 
@@ -77,17 +81,36 @@ public static class ChatCallEndpoints
         return on;
     }
 
+    /// <summary>CHAT_VIDEO (V035), cached for 10 s. A database without the switch means "off" (audio only).</summary>
+    public static async Task<bool> VideoEnabledAsync(IDbConnection c, IMemoryCache cache)
+    {
+        if (cache.TryGetValue("chat:video-enabled", out bool on)) return on;
+        on = (await RoomFeatureEndpoints.EnabledAsync(c)).Contains(VideoFeatureKey);
+        cache.Set("chat:video-enabled", on, TimeSpan.FromSeconds(10));
+        return on;
+    }
+
+    static string Kind(string type, string media) => (type, media) switch
+    {
+        ("GROUP", "VIDEO") => "Group video call",
+        ("GROUP", _) => "Group audio call",
+        (_, "VIDEO") => "Video call",
+        _ => "Audio call",
+    };
+
     // ---- Data -------------------------------------------------------------------------------------------------------------
 
     public sealed record CallRow(long CallId, Guid Id, long? ConversationId, Guid? ConversationPublicId, string? ConversationName, string ConversationType,
-        string Type, long StartedByUserId, string LiveKitRoomName, string Status, DateTime CreatedUtc, DateTime? AnsweredUtc, DateTime? EndedUtc, string? EndReason);
+        string Type, long StartedByUserId, string LiveKitRoomName, string Status, DateTime CreatedUtc, DateTime? AnsweredUtc, DateTime? EndedUtc, string? EndReason,
+        string Media);
 
     public sealed record PartRow(long CallId, long UserId, Guid Id, string Name, string? Code, string State, DateTime InvitedUtc, DateTime? AnsweredUtc,
         DateTime? JoinedUtc, DateTime? LastConnectedUtc, DateTime? LeftUtc, long? InvitedByUserId);
 
     const string CallSelect = """
         SELECT cl.CallId, cl.PublicId AS Id, cl.ConversationId, cv.PublicId AS ConversationPublicId, cv.[Name] AS ConversationName, ISNULL(cv.[Type], 'GROUP') AS ConversationType,
-               cl.[Type], cl.StartedByUserId, cl.LiveKitRoomName, cl.[Status], cl.CreatedUtc, cl.AnsweredUtc, cl.EndedUtc, cl.EndReason
+               cl.[Type], cl.StartedByUserId, cl.LiveKitRoomName, cl.[Status], cl.CreatedUtc, cl.AnsweredUtc, cl.EndedUtc, cl.EndReason,
+               cl.Media
         FROM chat.TRN_ChatCall cl LEFT JOIN chat.TRN_ChatConversation cv ON cv.ConversationId = cl.ConversationId
         """;
 
@@ -108,6 +131,7 @@ public static class ChatCallEndpoints
     {
         id = call.Id,
         type = call.Type,
+        media = call.Media,
         status = call.Status,
         conversationId = call.ConversationPublicId,
         conversationType = call.ConversationType,
@@ -125,10 +149,11 @@ public static class ChatCallEndpoints
         }),
     };
 
-    static object Connection(CallServices s, CallRow call, ChatMe me)
+    /// <summary>The token for the call's room. The camera is an allowed source only while CHAT_VIDEO is on.</summary>
+    static object Connection(CallServices s, CallRow call, ChatMe me, bool camera)
     {
         var (token, exp) = s.Tokens.CreateParticipantToken(new ParticipantGrant(call.LiveKitRoomName, IdentityFor(me.Id), me.Name,
-            System.Text.Json.JsonSerializer.Serialize(new { type = "CALL", userId = me.Id }), CanPublish: true, CanScreenShare: false, RoomAdmin: false, CanPublishCamera: false),
+            System.Text.Json.JsonSerializer.Serialize(new { type = "CALL", userId = me.Id }), CanPublish: true, CanScreenShare: false, RoomAdmin: false, CanPublishCamera: camera),
             s.Clock.UtcNow);
         return new { url = s.LiveKit.PublicUrl, token, identity = IdentityFor(me.Id), expiresUtc = exp };
     }
@@ -211,13 +236,17 @@ public static class ChatCallEndpoints
 
     // ---- Endpoints --------------------------------------------------------------------------------------------------------
 
-    public sealed record StartInput(Guid ConversationId);
+    /// <param name="Video">Start as a video call (V035): needs CHAT_VIDEO on.</param>
+    public sealed record StartInput(Guid ConversationId, bool Video = false);
 
     static async Task<IResult> Start(StartInput input, CallServices s, HttpContext ctx)
     {
         using var c = await s.Db.OpenAsync();
         var (me, error) = await MeAsync(c, s, ctx);
         if (me is null) return error!;
+        var videoOn = await VideoEnabledAsync(c, s.Cache);
+        if (input.Video && !videoOn) return Problems.Create(403, "FEATURE_DISABLED", "Video calls are switched off by your administrator. Start an audio call instead.");
+        var media = input.Video ? "VIDEO" : "AUDIO";
         if (await ChatAccess.MemberAsync(c, input.ConversationId, me.UserId) is not { } m) return ChatAccess.NotFound();
         if ((await InCallAsync(c, [me.UserId])).Count > 0) return Db_.Conflict("You are already in a call. Leave it first.");
         var members = (await c.QueryAsync<long>("""
@@ -242,14 +271,14 @@ public static class ChatCallEndpoints
         using (var tx = c.BeginTransaction())
         {
             callId = await c.QuerySingleAsync<long>("""
-                INSERT chat.TRN_ChatCall (ConversationId, [Type], StartedByUserId, LiveKitRoomName) OUTPUT inserted.CallId VALUES (@cid, @type, @me, @room)
-                """, new { cid = m.ConversationId, type = m.IsGroup ? "GROUP" : "DIRECT", me = me.UserId, room }, tx);
+                INSERT chat.TRN_ChatCall (ConversationId, [Type], StartedByUserId, LiveKitRoomName, Media) OUTPUT inserted.CallId VALUES (@cid, @type, @me, @room, @media)
+                """, new { cid = m.ConversationId, type = m.IsGroup ? "GROUP" : "DIRECT", me = me.UserId, room, media }, tx);
             await c.ExecuteAsync("INSERT chat.TRN_ChatCallParticipant (CallId, UserId, [State], AnsweredUtc) VALUES (@callId, @me, 'ACCEPTED', @now)",
                 new { callId, me = me.UserId, now }, tx);
             await c.ExecuteAsync("INSERT chat.TRN_ChatCallParticipant (CallId, UserId, InvitedByUserId, [State]) VALUES (@callId, @u, @me, @state)",
                 members.Select(u => new { callId, u, me = me.UserId, state = busy.Contains(u) ? "BUSY" : "RINGING" }), tx);
             var publicId = await c.ExecuteScalarAsync<Guid>("SELECT PublicId FROM chat.TRN_ChatCall WHERE CallId = @callId", new { callId }, tx);
-            await Audit.WriteAsync(c, "USER", me.UserId, "CHAT_CALL_STARTED", "ChatCall", publicId.ToString(), m.IsGroup ? "Group audio call started" : "Audio call started",
+            await Audit.WriteAsync(c, "USER", me.UserId, "CHAT_CALL_STARTED", "ChatCall", publicId.ToString(), Kind(m.IsGroup ? "GROUP" : "DIRECT", media) + " started",
                 ClientInfo.From(ctx).Ip, tx, newValues: new { invited = members.Count, busy = busy.Count });
             tx.Commit();
         }
@@ -261,7 +290,7 @@ public static class ChatCallEndpoints
         await s.Push.ToUsersAsync(parts.Where(p => p.State == "RINGING").Select(p => p.UserId), "call.incoming", dto);
         await s.Push.ToUsersAsync([me.UserId], "call.updated", dto);
         await PushPresenceAsync(c, s, [me.UserId]);
-        return Results.Ok(new { call = dto, connection = call.Status is "RINGING" or "ACTIVE" ? Connection(s, call, me) : null, skipped = SkippedDto(skipped) });
+        return Results.Ok(new { call = dto, connection = call.Status is "RINGING" or "ACTIVE" ? Connection(s, call, me, videoOn) : null, skipped = SkippedDto(skipped) });
     }
 
     static async Task<IResult> Accept(Guid id, CallServices s, HttpContext ctx)
@@ -303,7 +332,8 @@ public static class ChatCallEndpoints
     static async Task<IResult> WithConnection(IDbConnection c, CallServices s, long callId, ChatMe me)
     {
         var call = (await LoadCallAsync(c, callId))!;
-        return Results.Ok(new { call = Dto(call, await LoadPartsAsync(c, callId), s.Clock.UtcNow), connection = Connection(s, call, me) });
+        var camera = await VideoEnabledAsync(c, s.Cache);
+        return Results.Ok(new { call = Dto(call, await LoadPartsAsync(c, callId), s.Clock.UtcNow), connection = Connection(s, call, me, camera) });
     }
 
     static async Task<IResult> Decline(Guid id, CallServices s, HttpContext ctx)
@@ -433,7 +463,8 @@ public static class ChatCallEndpoints
         using var c = await s.Db.OpenAsync();
         var (me, error) = await ChatAccess.MeAsync(c, ctx, s.Cache);
         if (me is null) return error!;
-        if (!await CallsEnabledAsync(c, s.Cache)) return Results.Ok(new { enabled = false, maxParticipants = s.Options.MaxCallParticipants });
+        if (!await CallsEnabledAsync(c, s.Cache)) return Results.Ok(new { enabled = false, video = false, maxParticipants = s.Options.MaxCallParticipants });
+        var video = s.LiveKit.IsConfigured && await VideoEnabledAsync(c, s.Cache);
         var open = (await c.QueryAsync<long>("""
             SELECT cl.CallId FROM chat.TRN_ChatCall cl JOIN chat.TRN_ChatCallParticipant p ON p.CallId = cl.CallId AND p.UserId = @me
             WHERE cl.[Status] IN ('RINGING', 'ACTIVE') AND (p.[State] = 'RINGING' OR (p.[State] = 'ACCEPTED' AND p.LeftUtc IS NULL))
@@ -442,7 +473,7 @@ public static class ChatCallEndpoints
         var calls = new List<object>();
         foreach (var id in open)
             if (await LoadCallAsync(c, id) is { } call) calls.Add(Dto(call, await LoadPartsAsync(c, id), s.Clock.UtcNow));
-        return Results.Ok(new { enabled = s.LiveKit.IsConfigured, maxParticipants = s.Options.MaxCallParticipants, calls });
+        return Results.Ok(new { enabled = s.LiveKit.IsConfigured, video, maxParticipants = s.Options.MaxCallParticipants, calls });
     }
 
     /// <summary>Call history (newest first, 40 per page; ?beforeId= for more, ?search= by name).</summary>
@@ -515,16 +546,17 @@ public static class ChatCallEndpoints
             {
                 var starter = await c.ExecuteScalarAsync<string>("SELECT e.DisplayName FROM auth.Users u JOIN org.Employees e ON e.EmployeeId = u.EmployeeId WHERE u.UserId = @u",
                     new { u = call.StartedByUserId }, tx);
-                var kind = call.Type == "GROUP" ? "Group audio call" : "Audio call";
+                var kind = Kind(call.Type, call.Media);
+                var icon = call.Media == "VIDEO" ? "📹" : "📞";
                 var line = status switch
                 {
-                    "ENDED" => $"📞 {kind} · {Duration(now - call.AnsweredUtc!.Value)}",
-                    "DECLINED" => $"📞 {kind} from {starter} declined",
-                    _ => reason == "BUSY" ? $"📞 {kind} from {starter} not answered (busy)" : $"📞 Missed {kind.ToLowerInvariant()} from {starter}",
+                    "ENDED" => $"{icon} {kind} · {Duration(now - call.AnsweredUtc!.Value)}",
+                    "DECLINED" => $"{icon} {kind} from {starter} declined",
+                    _ => reason == "BUSY" ? $"{icon} {kind} from {starter} not answered (busy)" : $"{icon} Missed {kind.ToLowerInvariant()} from {starter}",
                 };
                 await ChatEndpoints.SystemMessageAsync(c, tx, cid, line);
             }
-            await Audit.WriteAsync(c, "SYSTEM", null, "CHAT_CALL_ENDED", "ChatCall", call.Id.ToString(), $"Audio call {status.ToLowerInvariant()} ({reason})", null, tx,
+            await Audit.WriteAsync(c, "SYSTEM", null, "CHAT_CALL_ENDED", "ChatCall", call.Id.ToString(), $"{Kind(call.Type, call.Media)} {status.ToLowerInvariant()} ({reason})", null, tx,
                 newValues: new { status, reason, seconds = call.AnsweredUtc is { } a ? (int)(now - a).TotalSeconds : 0 });
             tx.Commit();
         }
@@ -545,11 +577,15 @@ public static class ChatCallEndpoints
     {
         var ids = userIds.Distinct().ToList();
         if (ids.Count == 0) return;
-        var conv = await c.ExecuteScalarAsync<Guid?>("SELECT cv.PublicId FROM chat.TRN_ChatCall cl JOIN chat.TRN_ChatConversation cv ON cv.ConversationId = cl.ConversationId WHERE cl.CallId = @callId", new { callId });
-        var title = $"Missed call from {fromName}";
+        var info = await c.QuerySingleOrDefaultAsync<(Guid? Conv, string Media)>("""
+            SELECT cv.PublicId AS Conv, cl.Media FROM chat.TRN_ChatCall cl LEFT JOIN chat.TRN_ChatConversation cv ON cv.ConversationId = cl.ConversationId WHERE cl.CallId = @callId
+            """, new { callId });
+        var conv = info.Conv;
+        var video = info.Media == "VIDEO";
+        var title = $"Missed {(video ? "video " : "")}call from {fromName}";
         await c.ExecuteAsync("""
             INSERT mtg.MeetingNotifications (RecipientUserId, MeetingId, [Type], Title, Body, LinkPath) VALUES (@u, NULL, 'MISSED_CALL', @title, @body, @link)
-            """, ids.Select(u => new { u, title = title.Length > 200 ? title[..199] + "…" : title, body = "Audio call in Chat. Open the chat to call back.", link = conv is { } g ? $"/chat?c={g}" : "/chat" }));
+            """, ids.Select(u => new { u, title = title.Length > 200 ? title[..199] + "…" : title, body = video ? "Video call in Chat. Open the chat to call back." : "Audio call in Chat. Open the chat to call back.", link = conv is { } g ? $"/chat?c={g}" : "/chat" }));
         await push.ToUsersAsync(ids, "notification.new", new { type = "MISSED_CALL", title });
     }
 }

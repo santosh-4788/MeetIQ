@@ -25,7 +25,7 @@ export function loadPhotos(force = false) {
   loading = http<{ id: string; emp: string | null; v: string }[]>('/people/photos').then(
     (rows) => {
       versions.clear()
-      for (const r of rows) put(r.id, r.emp, r.v)
+      for (const r of rows ?? []) put(r.id, r.emp, r.v)
       for (const c of recent) if (c.at >= asked) apply(c.id, c.emp, c.v)
       emit()
     },

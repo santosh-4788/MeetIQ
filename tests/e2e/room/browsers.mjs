@@ -71,6 +71,9 @@ const hema = await launch(PROFILES['edge-desktop'])
 await login(hema, HOST.email)
 await hema.goto(`/chat?c=${conv}`)
 await hema.getByTestId('chat-view').waitFor()
+hema.on('crash', () => log('!! Hema page CRASHED'))
+hema.on('close', () => log('!! Hema page CLOSED'))
+hema.on('pageerror', (e) => log('!! Hema pageerror ' + e.message.slice(0, 200)))
 
 let currentPage = null
 async function scenario(profileName, id, title, fn) {
@@ -177,7 +180,7 @@ for (const name of chosen) {
     if (P.phone) {
       await page.getByRole('button', { name: 'More options' }).click()
       await page.getByTestId('chat-menu').getByRole('menuitem', { name: /Search in chat/ }).click()
-    } else await page.getByRole('button', { name: 'Search in this chat' }).click()
+    } else { await page.getByRole('button', { name: 'More options' }).click(); await page.getByTestId('chat-menu').getByRole('menuitem', { name: /Search in chat/ }).click() }
     await page.getByTestId('chat-search').getByLabel('Search in this chat').fill(`report tomorrow ${t}`)
     await page.getByTestId('chat-search-result').first().waitFor({ timeout: 10_000 })
     await page.getByTestId('chat-search').getByRole('button', { name: 'Close search' }).click()

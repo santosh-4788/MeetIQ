@@ -1,10 +1,12 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import {
-  Check, ChevronDown, Mic, MicOff, Minimize2, Phone, PhoneOff, Signal, SignalLow, SignalZero, UserPlus, Users, Volume1, Volume2, Wifi, X,
+  Check, ChevronDown, Maximize2, Mic, MicOff, Minimize2, Phone, PhoneOff, Settings2, Signal, SignalLow, SignalZero, SwitchCamera, UserPlus, Users, Video, VideoOff,
+  Volume1, Volume2, Wifi, X,
 } from 'lucide-react'
+import type { VideoTrack } from 'livekit-client'
 import { appSpeaker } from '../room/androidBridge'
-import type { Call } from '../../api/calls'
+import type { Call, CallParticipant } from '../../api/calls'
 import { errorMessage } from '../../api/types'
 import { Avatar } from '../../components/ui/Avatar'
 import { Button } from '../../components/ui/Button'
@@ -12,7 +14,7 @@ import { Dialog } from '../../components/ui/Overlay'
 import { useToast } from '../../components/ui/Toast'
 import { cn } from '../../lib/cn'
 import { useChat } from './ChatProvider'
-import { matchesIdentity, useCalls, type ActiveCall } from './CallProvider'
+import { matchesIdentity, useCalls, type ActiveCall, type VideoFeed } from './CallProvider'
 import { PresenceDot, usePeopleSearch } from './ChatParts'
 import { usePhone } from './usePhone'
 import './chat.css'
@@ -31,6 +33,15 @@ function callName(c: Call, meId: string | null) {
   const others = c.participants.filter((p) => p.id !== meId)
   return others.length === 1 ? others[0].name : others.map((p) => p.name.split(' ')[0]).join(', ')
 }
+
+const isVideo = (c: Call) => c.media === 'VIDEO'
+/** "OneInsure video call", "Group audio call", … for the ringing screens. */
+function callKind(c: Call) {
+  const group = c.type === 'GROUP' || !!c.title
+  return `${group ? 'Group' : 'OneInsure'} ${isVideo(c) ? 'video' : 'audio'} call`
+}
+/** Phones and tablets: front / back camera switch. */
+const touchDevice = () => /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && !/Chrome\/|Edg\/|Firefox\//.test(navigator.userAgent) && navigator.maxTouchPoints > 1)
 
 function Timer({ since }: { since: number }) {
   const [now, setNow] = useState(Date.now())
@@ -79,16 +90,27 @@ export function CallOverlay() {
                     <Avatar name={c.startedBy?.name ?? '?'} userId={c.startedBy?.id} size={52} className="ring-2 ring-white/30" />
                   </span>
                   <div className="min-w-0 flex-1">
-                    <p className="text-[13px] text-white/65">{c.type === 'GROUP' || c.title ? 'Group audio call' : 'OneInsure audio call'}</p>
+                    <p className="flex items-center gap-1 text-[13px] text-white/65" data-testid="call-incoming-kind">{isVideo(c) && <Video className="size-3.5" />}{callKind(c)}</p>
                     <p className="truncate text-[17px] font-semibold" data-testid="call-incoming-name">{c.startedBy?.name}</p>
                     <p className="truncate text-[13px] text-white/60">{c.title ? c.title : c.startedBy?.code ? `Employee code ${c.startedBy.code}` : 'is calling you'}</p>
                   </div>
                   <button type="button" onClick={() => calls.decline(c.id)} aria-label="Decline" title="Decline" className="flex size-11 shrink-0 items-center justify-center rounded-full bg-[#ff3b30] active:brightness-90" data-testid="call-decline">
                     <PhoneOff className="size-5" />
                   </button>
-                  <button type="button" onClick={() => calls.accept(c.id)} aria-label="Accept" title="Accept" className="flex size-11 shrink-0 items-center justify-center rounded-full bg-[#34c759] active:brightness-90" data-testid="call-accept" autoFocus>
-                    <Phone className="size-5" />
-                  </button>
+                  {isVideo(c) && calls.video ? (
+                    <>
+                      <button type="button" onClick={() => calls.accept(c.id)} aria-label="Answer with audio only" title="Answer with audio only" className="ios-call-btn size-11 shrink-0" data-testid="call-accept-audio">
+                        <Phone className="size-5" />
+                      </button>
+                      <button type="button" onClick={() => calls.accept(c.id, true)} aria-label="Answer with video" title="Answer with video" className="flex size-11 shrink-0 items-center justify-center rounded-full bg-[#34c759] active:brightness-90" data-testid="call-accept" autoFocus>
+                        <Video className="size-5" />
+                      </button>
+                    </>
+                  ) : (
+                    <button type="button" onClick={() => calls.accept(c.id)} aria-label="Accept" title="Accept" className="flex size-11 shrink-0 items-center justify-center rounded-full bg-[#34c759] active:brightness-90" data-testid="call-accept" autoFocus>
+                      <Phone className="size-5" />
+                    </button>
+                  )}
                 </div>
               </motion.div>
             ))}
@@ -121,7 +143,7 @@ function IncomingPhone({ c, more }: { c: Call; more: number }) {
       aria-live="assertive"
       data-testid="call-incoming"
     >
-      <p className="text-[15px] text-white/70">{c.type === 'GROUP' || c.title ? 'Group audio call' : 'OneInsure audio call'}</p>
+      <p className="flex items-center gap-1.5 text-[15px] text-white/70" data-testid="call-incoming-kind">{isVideo(c) && <Video className="size-4" />}{callKind(c)}</p>
       <p className="mt-1 max-w-full truncate text-[32px] leading-[40px] font-normal tracking-[-0.02em]" data-testid="call-incoming-name">{c.startedBy?.name}</p>
       <p className="mt-0.5 max-w-full truncate text-[15px] text-white/60">{c.title ? c.title : c.startedBy?.code ? `Employee code ${c.startedBy.code}` : 'is calling you'}</p>
       <span className="relative mt-10 flex size-[112px] items-center justify-center">
@@ -130,19 +152,36 @@ function IncomingPhone({ c, more }: { c: Call; more: number }) {
       </span>
       {more > 0 && <p className="mt-6 text-[13px] text-white/60">+{more} more call{more > 1 ? 's' : ''} waiting</p>}
       <div className="flex-1" />
-      <div className="flex w-full max-w-[300px] items-start justify-between">
+      <div className={cn('flex w-full items-start justify-between', isVideo(c) && calls.video ? 'max-w-[320px]' : 'max-w-[300px]')}>
         <span className="flex flex-col items-center gap-2">
           <button type="button" onClick={() => calls.decline(c.id)} aria-label="Decline" className="flex size-[76px] items-center justify-center rounded-full bg-[#ff3b30] shadow-[0_8px_24px_rgb(255_59_48/0.4)] active:brightness-90" data-testid="call-decline">
             <PhoneOff className="size-8" />
           </button>
           <span className="ios-call-label">Decline</span>
         </span>
-        <span className="flex flex-col items-center gap-2">
-          <button type="button" onClick={() => calls.accept(c.id)} aria-label="Accept" className="flex size-[76px] items-center justify-center rounded-full bg-[#34c759] shadow-[0_8px_24px_rgb(52_199_89/0.4)] active:brightness-90" data-testid="call-accept" autoFocus>
-            <Phone className="size-8" />
-          </button>
-          <span className="ios-call-label">Accept</span>
-        </span>
+        {isVideo(c) && calls.video ? (
+          <>
+            <span className="flex flex-col items-center gap-2">
+              <button type="button" onClick={() => calls.accept(c.id)} aria-label="Answer with audio only" className="ios-call-btn size-[76px]" data-testid="call-accept-audio">
+                <Phone className="size-8" />
+              </button>
+              <span className="ios-call-label">Audio</span>
+            </span>
+            <span className="flex flex-col items-center gap-2">
+              <button type="button" onClick={() => calls.accept(c.id, true)} aria-label="Answer with video" className="flex size-[76px] items-center justify-center rounded-full bg-[#34c759] shadow-[0_8px_24px_rgb(52_199_89/0.4)] active:brightness-90" data-testid="call-accept" autoFocus>
+                <Video className="size-8" />
+              </button>
+              <span className="ios-call-label">Video</span>
+            </span>
+          </>
+        ) : (
+          <span className="flex flex-col items-center gap-2">
+            <button type="button" onClick={() => calls.accept(c.id)} aria-label="Accept" className="flex size-[76px] items-center justify-center rounded-full bg-[#34c759] shadow-[0_8px_24px_rgb(52_199_89/0.4)] active:brightness-90" data-testid="call-accept" autoFocus>
+              <Phone className="size-8" />
+            </button>
+            <span className="ios-call-label">Accept</span>
+          </span>
+        )}
       </div>
     </motion.div>
   )
@@ -151,6 +190,7 @@ function IncomingPhone({ c, more }: { c: Call; more: number }) {
 function ActivePanel({ a, meId, phone }: { a: ActiveCall; meId: string | null; phone: boolean }) {
   const calls = useCalls()
   const [small, setSmall] = useState(false)
+  const [large, setLarge] = useState(false)
   const [adding, setAdding] = useState(false)
   const [settings, setSettings] = useState(false)
   // Android app 1.2.2+: real loudspeaker / earpiece switch. null = no switch here (computers, browsers, older apps): the
@@ -215,6 +255,123 @@ function ActivePanel({ a, meId, phone }: { a: ActiveCall; meId: string | null; p
     </ul>
   )
 
+  // ---- Video (V035): a video call, or an audio call where someone turned the camera on. ----
+  const videoMode = a.phase !== 'ended' && (a.videos.length > 0 || isVideo(c))
+  const errors = (a.micError || a.cameraError) && (
+    <div className="flex flex-col items-center gap-1.5" role="alert">
+      {a.micError && <p className="rounded-xl bg-black/55 px-3 py-1.5 text-[12.5px] text-[#ffe680] backdrop-blur">{a.micError}</p>}
+      {a.cameraError && <p className="rounded-xl bg-black/55 px-3 py-1.5 text-[12.5px] text-[#ffe680] backdrop-blur" data-testid="call-camera-error">{a.cameraError}</p>}
+    </div>
+  )
+  const cameraLabel = a.camera ? 'Turn camera off' : 'Turn camera on'
+  const flip = a.camera && touchDevice()
+  if (videoMode && !(phone && small)) {
+    const controls = (
+      <div className="flex items-center justify-center gap-3 sm:gap-4">
+        <RoundButton label={cameraLabel} onClick={calls.toggleCamera} active={!a.camera} disabled={!calls.video} testId="call-camera">
+          {a.camera ? <Video className="size-5" /> : <VideoOff className="size-5" />}
+        </RoundButton>
+        {flip && (
+          <RoundButton label="Switch camera" onClick={calls.flipCamera} testId="call-flip">
+            <SwitchCamera className="size-5" />
+          </RoundButton>
+        )}
+        <RoundButton label={a.muted ? 'Unmute' : 'Mute'} onClick={calls.toggleMute} active={a.muted} testId="call-mute">
+          {a.muted ? <MicOff className="size-5" /> : <Mic className="size-5" />}
+        </RoundButton>
+        {phone ? (
+          <RoundButton label={speakerLabel} onClick={onSpeaker} active={!!speaker} testId="call-speaker">
+            {speaker === false ? <Volume1 className="size-5" /> : <Volume2 className="size-5" />}
+          </RoundButton>
+        ) : (
+          <RoundButton label="Camera, microphone and speaker" onClick={() => setSettings(true)} testId="call-devices">
+            <Settings2 className="size-5" />
+          </RoundButton>
+        )}
+        <button type="button" onClick={calls.hangUp} aria-label={hangLabel} title={hangLabel} className="flex size-[52px] items-center justify-center rounded-full bg-[#ff3b30] text-white shadow-[0_6px_16px_rgb(255_59_48/0.45)] active:brightness-90" data-testid="call-hangup">
+          <PhoneOff className="size-5" />
+        </button>
+      </div>
+    )
+    const endAll = c.type === 'GROUP' && iStarted && (
+      <button type="button" onClick={calls.endForAll} className="text-[13px] font-medium text-white/70 hover:text-white" data-testid="call-end-all">
+        End call for everyone
+      </button>
+    )
+    const title = (
+      <div className="min-w-0 flex-1 text-center">
+        <p className="truncate text-[17px] font-semibold [text-shadow:0_1px_6px_rgb(0_0_0/0.5)]" data-testid="call-title">{callName(c, meId)}</p>
+        <p className={cn('text-[13px] [text-shadow:0_1px_6px_rgb(0_0_0/0.5)]', a.phase === 'reconnecting' ? 'text-[#ffcc00]' : 'text-white/80')}>{statusLine}</p>
+      </div>
+    )
+    // Phones: FaceTime-style full screen. Computers: a card at the bottom right that can be made large.
+    if (phone)
+      return (
+        <motion.section
+          initial={{ opacity: 0, y: 40 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: 40 }}
+          className="ios fixed inset-0 z-[66] overflow-hidden bg-black text-white"
+          aria-label={callKind(c)}
+          data-testid="call-panel"
+          data-video="true"
+        >
+          <VideoStage a={a} meId={meId} phone fit="cover" />
+          <div className="absolute inset-x-0 top-0 flex items-start gap-2 bg-gradient-to-b from-black/65 to-transparent px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-10">
+            <button type="button" onClick={() => setSmall(true)} aria-label="Minimise the call" title="Minimise" className="ios-call-btn size-10 shrink-0">
+              <Minimize2 className="size-[18px]" />
+            </button>
+            {title}
+            <button type="button" onClick={() => setAdding(true)} disabled={open >= calls.maxParticipants} aria-label="Add people" title="Add people" className="ios-call-btn size-10 shrink-0" data-testid="call-add">
+              <UserPlus className="size-[18px]" />
+            </button>
+          </div>
+          <div className="absolute inset-x-0 bottom-0 flex flex-col items-center gap-3 bg-gradient-to-t from-black/75 to-transparent px-3 pt-12 pb-[max(1.75rem,var(--sab))]">
+            {errors}
+            {controls}
+            {endAll}
+          </div>
+          {dialogs}
+        </motion.section>
+      )
+    return (
+      <motion.section
+        initial={{ opacity: 0, y: 24 }}
+        animate={{ opacity: 1, y: 0 }}
+        exit={{ opacity: 0, y: 24 }}
+        className={cn(
+          'ios fixed z-[66] flex flex-col overflow-hidden bg-[#0b0d12] text-white shadow-[0_18px_48px_rgb(0_0_0/0.45)] ring-1 ring-white/10',
+          large ? 'inset-3 rounded-[22px] md:inset-6' : 'right-3 bottom-[calc(4.75rem+var(--sab))] left-3 rounded-[22px] sm:left-auto sm:w-[440px] md:bottom-4',
+        )}
+        aria-label={callKind(c)}
+        data-testid="call-panel"
+        data-video="true"
+      >
+        <div className={cn('relative', large ? 'min-h-0 flex-1' : 'aspect-[4/3]')}>
+          <VideoStage a={a} meId={meId} phone={false} fit={large ? 'contain' : 'cover'} large={large} />
+          <div className="absolute inset-x-0 top-0 flex items-start gap-2 bg-gradient-to-b from-black/60 to-transparent px-3 pt-2.5 pb-8">
+            <span className="size-8 shrink-0" />
+            {title}
+            <button type="button" onClick={() => setLarge((v) => !v)} aria-label={large ? 'Make the call smaller' : 'Make the call larger'} title={large ? 'Smaller' : 'Larger'} className="ios-call-btn size-8 shrink-0" data-testid="call-expand">
+              {large ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
+            </button>
+          </div>
+          {errors && <div className="absolute inset-x-0 bottom-2 px-3">{errors}</div>}
+        </div>
+        <div className="flex flex-col items-center gap-2 px-4 pt-3 pb-3.5">
+          <div className="flex items-center gap-3 sm:gap-4">
+            {controls}
+            <RoundButton label="Add people" onClick={() => setAdding(true)} disabled={open >= calls.maxParticipants} testId="call-add">
+              <UserPlus className="size-5" />
+            </RoundButton>
+          </div>
+          {endAll}
+        </div>
+        {dialogs}
+      </motion.section>
+    )
+  }
+
   // Phones: full-screen in-call screen, or a green pill at the top while minimised.
   if (phone)
     return small ? (
@@ -223,7 +380,7 @@ function ActivePanel({ a, meId, phone }: { a: ActiveCall; meId: string | null; p
         animate={{ opacity: 1, y: 0 }}
         exit={{ opacity: 0, y: -12 }}
         className="ios fixed top-[max(0.5rem,env(safe-area-inset-top))] left-1/2 z-[66] flex -translate-x-1/2 items-center gap-2 rounded-full bg-[#34c759] py-1.5 pr-1.5 pl-4 text-white shadow-[0_8px_24px_rgb(0_0_0/0.25)]"
-        aria-label="Audio call"
+        aria-label={callKind(c)}
         data-testid="call-panel"
       >
         <button type="button" onClick={() => setSmall(false)} className="flex items-center gap-2 text-[14px] font-semibold" aria-label="Return to the call">
@@ -242,7 +399,7 @@ function ActivePanel({ a, meId, phone }: { a: ActiveCall; meId: string | null; p
         animate={{ opacity: 1, y: 0 }}
         exit={{ opacity: 0, y: 40 }}
         className="ios ios-call-bg fixed inset-0 z-[66] flex flex-col items-center px-6 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(2.5rem,var(--sab))] text-center"
-        aria-label="Audio call"
+        aria-label={callKind(c)}
         data-testid="call-panel"
       >
         <div className="flex w-full justify-start">
@@ -261,6 +418,7 @@ function ActivePanel({ a, meId, phone }: { a: ActiveCall; meId: string | null; p
         <p className={cn('mt-1 text-[17px]', a.phase === 'reconnecting' ? 'text-[#ffcc00]' : 'text-white/70')}>{statusLine}</p>
         {(group || c.participants.length > 2) && participantList}
         {a.micError && <p className="mt-4 rounded-xl bg-[#ffcc00]/15 px-3 py-2 text-[13px] text-[#ffe680]" role="alert">{a.micError}</p>}
+        {a.cameraError && <p className="mt-2 rounded-xl bg-[#ffcc00]/15 px-3 py-2 text-[13px] text-[#ffe680]" role="alert" data-testid="call-camera-error">{a.cameraError}</p>}
         <div className="flex-1" />
         {a.phase !== 'ended' && (
           <>
@@ -268,12 +426,19 @@ function ActivePanel({ a, meId, phone }: { a: ActiveCall; meId: string | null; p
               <CallKey label={a.muted ? 'Unmute' : 'Mute'} caption="mute" onClick={calls.toggleMute} active={a.muted} testId="call-mute">
                 {a.muted ? <MicOff className="size-7" /> : <Mic className="size-7" />}
               </CallKey>
+              {calls.video && (
+                <CallKey label={cameraLabel} caption="video" onClick={calls.toggleCamera} testId="call-camera">
+                  <Video className="size-7" />
+                </CallKey>
+              )}
               <CallKey label={speakerLabel} caption="speaker" onClick={onSpeaker} active={!!speaker} testId="call-speaker">
                 {speaker === false ? <Volume1 className="size-7" /> : <Volume2 className="size-7" />}
               </CallKey>
-              <CallKey label="Add people" caption="add" onClick={() => setAdding(true)} disabled={open >= calls.maxParticipants} testId="call-add">
-                <UserPlus className="size-7" />
-              </CallKey>
+              <span className={cn(calls.video && 'col-start-2')}>
+                <CallKey label="Add people" caption="add" onClick={() => setAdding(true)} disabled={open >= calls.maxParticipants} testId="call-add">
+                  <UserPlus className="size-7" />
+                </CallKey>
+              </span>
             </div>
             <button type="button" onClick={calls.hangUp} aria-label={hangLabel} title={hangLabel} className="mt-9 flex size-[76px] items-center justify-center rounded-full bg-[#ff3b30] shadow-[0_8px_24px_rgb(255_59_48/0.4)] active:brightness-90" data-testid="call-hangup">
               <PhoneOff className="size-8" />
@@ -296,7 +461,7 @@ function ActivePanel({ a, meId, phone }: { a: ActiveCall; meId: string | null; p
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: 24 }}
       className="ios ios-call-bg fixed right-3 bottom-[calc(4.75rem+var(--sab))] left-3 z-[66] overflow-hidden rounded-[22px] shadow-[0_18px_48px_rgb(0_0_0/0.4)] ring-1 ring-white/10 sm:left-auto sm:w-[370px] md:bottom-4"
-      aria-label="Audio call"
+      aria-label={callKind(c)}
       data-testid="call-panel"
     >
       <header className="flex items-center gap-3 px-4 pt-3.5 pb-2">
@@ -317,12 +482,18 @@ function ActivePanel({ a, meId, phone }: { a: ActiveCall; meId: string | null; p
       {!small && participantList}
 
       {a.micError && <p className="mx-4 mb-1 rounded-lg bg-[#ffcc00]/15 px-2.5 py-1.5 text-[12px] text-[#ffe680]" role="alert">{a.micError}</p>}
+      {a.cameraError && <p className="mx-4 mb-1 rounded-lg bg-[#ffcc00]/15 px-2.5 py-1.5 text-[12px] text-[#ffe680]" role="alert" data-testid="call-camera-error">{a.cameraError}</p>}
 
       {a.phase !== 'ended' && (
         <div className="flex items-center justify-center gap-4 px-4 pt-2 pb-4">
           <RoundButton label={a.muted ? 'Unmute' : 'Mute'} onClick={calls.toggleMute} active={a.muted} testId="call-mute">
             {a.muted ? <MicOff className="size-5" /> : <Mic className="size-5" />}
           </RoundButton>
+          {calls.video && (
+            <RoundButton label={cameraLabel} onClick={calls.toggleCamera} testId="call-camera">
+              <Video className="size-5" />
+            </RoundButton>
+          )}
           <RoundButton label={speakerLabel} onClick={onSpeaker} active={!!speaker} testId="call-speaker">
             {speaker === false ? <Volume1 className="size-5" /> : <Volume2 className="size-5" />}
           </RoundButton>
@@ -368,6 +539,151 @@ function RoundButton({ label, onClick, active, disabled, testId, children }: { l
     <button type="button" onClick={onClick} disabled={disabled} aria-label={label} title={label} aria-pressed={active} className="ios-call-btn size-[52px]" data-testid={testId}>
       {children}
     </button>
+  )
+}
+
+// ---- Video (V035) ----------------------------------------------------------------------------------------------------
+
+/** One camera picture. The sound is played separately (hidden audio elements), so the video element is always muted. */
+function VideoView({ track, mirror, fit, testId }: { track: VideoTrack; mirror?: boolean; fit: 'cover' | 'contain'; testId?: string }) {
+  const ref = useRef<HTMLVideoElement>(null)
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    track.attach(el)
+    return () => {
+      track.detach(el)
+    }
+  }, [track])
+  return (
+    <video
+      ref={ref}
+      autoPlay
+      playsInline
+      muted
+      className={cn('absolute inset-0 size-full bg-black', fit === 'cover' ? 'object-cover' : 'object-contain', mirror && '-scale-x-100')}
+      data-testid={testId}
+    />
+  )
+}
+
+/** A colleague without a picture (camera off, still joining, ringing): their photo on the call background. */
+function NoVideo({ p, big, label }: { p: { id: string; name: string } | undefined; big?: boolean; label?: string }) {
+  return (
+    <div className="ios-call-bg absolute inset-0 flex flex-col items-center justify-center gap-2 text-center">
+      <Avatar name={p?.name ?? '?'} userId={p?.id} size={big ? 112 : 64} className="ring-4 ring-white/10" />
+      {label && <span className="text-[12.5px] text-white/65">{label}</span>}
+    </div>
+  )
+}
+
+/**
+ * The picture area. One-to-one: the colleague fills it and my own picture floats in a corner (it fills the screen while
+ * the call is still ringing, like FaceTime). Groups: a grid with a tile for everyone, me included.
+ */
+function VideoStage({ a, meId, phone, fit, large }: { a: ActiveCall; meId: string | null; phone: boolean; fit: 'cover' | 'contain'; large?: boolean }) {
+  const c = a.call
+  const others = c.participants.filter((p) => p.id !== meId && (p.state === 'ACCEPTED' || p.state === 'RINGING'))
+  const feedOf = (id: string) => a.videos.find((v) => !v.local && matchesIdentity(id, v.id))
+  const mine = a.videos.find((v) => v.local)
+  const mirror = a.facing === 'user'
+  const speaking = (id: string) => a.speaking.some((s) => matchesIdentity(id, s))
+  const stateOf = (p: CallParticipant) => (p.state === 'RINGING' ? 'Ringing…' : !p.connected ? 'Joining…' : null)
+
+  if (others.length <= 1) {
+    const other = others[0] ?? c.participants.find((p) => p.id !== meId)
+    const theirs = other ? feedOf(other.id) : undefined
+    const selfMain = !theirs && !!mine && (a.phase === 'calling' || a.phase === 'connecting')
+    return (
+      <div className="absolute inset-0" data-testid="call-stage">
+        {theirs ? (
+          <VideoView track={theirs.track} fit={fit} testId="call-video-remote" />
+        ) : selfMain && mine ? (
+          <VideoView track={mine.track} fit="cover" mirror={mirror} testId="call-video-self" />
+        ) : (
+          <NoVideo p={other} big label={other && other.state === 'ACCEPTED' && (other.connected || a.phase === 'connected') ? 'Camera off' : undefined} />
+        )}
+        {mine && !selfMain && <SelfView feed={mine} mirror={mirror} phone={phone} large={large} muted={a.muted} />}
+      </div>
+    )
+  }
+
+  const me = c.participants.find((p) => p.id === meId)
+  const tiles = [...others, ...(me ? [me] : [])]
+  const n = tiles.length
+  const cols = phone ? (n <= 2 ? 1 : 2) : n <= 1 ? 1 : n <= 4 ? 2 : 3
+  return (
+    <div className={cn('absolute inset-0 grid gap-1.5 p-1.5', phone && 'pt-[calc(env(safe-area-inset-top)+4.5rem)] pb-[calc(var(--sab)+9rem)]')} style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }} data-testid="call-stage">
+      {tiles.map((p) => {
+        const self = p.id === meId
+        const feed = self ? mine : feedOf(p.id)
+        return (
+          <div key={p.id} className={cn('relative min-h-0 overflow-hidden rounded-2xl bg-[#1c1c1e] ring-2 transition-[box-shadow]', speaking(p.id) ? 'ring-[#34c759]' : 'ring-transparent')} data-testid="call-tile">
+            {feed ? <VideoView track={feed.track} fit="cover" mirror={self && mirror} /> : <NoVideo p={p} label={self ? undefined : stateOf(p) ?? 'Camera off'} />}
+            <span className="absolute bottom-1.5 left-1.5 flex max-w-[calc(100%-0.75rem)] items-center gap-1 rounded-full bg-black/55 px-2 py-0.5 text-[12px] backdrop-blur">
+              {self && a.muted && <MicOff className="size-3 shrink-0" />}
+              <span className="truncate">{self ? 'You' : p.name}</span>
+            </span>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+type Corner = 'tl' | 'tr' | 'bl' | 'br'
+
+/** My own picture in a corner; drag it to any corner. */
+function SelfView({ feed, mirror, phone, large, muted }: { feed: VideoFeed; mirror: boolean; phone: boolean; large?: boolean; muted: boolean }) {
+  const [corner, setCorner] = useState<Corner>(phone ? 'tr' : 'br')
+  const [drag, setDrag] = useState<{ x: number; y: number } | null>(null)
+  const from = useRef<{ x: number; y: number } | null>(null)
+  const box = useRef<HTMLDivElement>(null)
+  const down = (e: ReactPointerEvent) => {
+    from.current = { x: e.clientX, y: e.clientY }
+    e.currentTarget.setPointerCapture(e.pointerId)
+  }
+  const move = (e: ReactPointerEvent) => from.current && setDrag({ x: e.clientX - from.current.x, y: e.clientY - from.current.y })
+  const up = (e: ReactPointerEvent) => {
+    if (!from.current) return
+    from.current = null
+    setDrag(null)
+    const stage = box.current?.parentElement?.getBoundingClientRect()
+    if (!stage) return
+    const right = e.clientX > stage.left + stage.width / 2
+    const bottom = e.clientY > stage.top + stage.height / 2
+    setCorner(`${bottom ? 'b' : 't'}${right ? 'r' : 'l'}` as Corner)
+  }
+  const place = {
+    tl: phone ? 'top-[calc(env(safe-area-inset-top)+4.5rem)] left-3' : 'top-12 left-3',
+    tr: phone ? 'top-[calc(env(safe-area-inset-top)+4.5rem)] right-3' : 'top-12 right-3',
+    bl: phone ? 'bottom-[calc(var(--sab)+8.5rem)] left-3' : 'bottom-3 left-3',
+    br: phone ? 'bottom-[calc(var(--sab)+8.5rem)] right-3' : 'bottom-3 right-3',
+  }[corner]
+  return (
+    <div
+      ref={box}
+      onPointerDown={down}
+      onPointerMove={move}
+      onPointerUp={up}
+      onPointerCancel={up}
+      className={cn(
+        'absolute z-[1] touch-none overflow-hidden rounded-2xl bg-[#1c1c1e] shadow-[0_8px_24px_rgb(0_0_0/0.45)] ring-1 ring-white/20 select-none',
+        drag ? 'cursor-grabbing' : 'cursor-grab transition-[top,left,right,bottom] duration-200',
+        phone ? 'aspect-[3/4] w-[104px]' : large ? 'aspect-video w-[240px]' : 'aspect-video w-[132px]',
+        place,
+      )}
+      style={drag ? { transform: `translate(${drag.x}px, ${drag.y}px)` } : undefined}
+      aria-label="Your camera"
+      data-testid="call-self-view"
+    >
+      <VideoView track={feed.track} fit="cover" mirror={mirror} />
+      {muted && (
+        <span className="absolute right-1 bottom-1 flex size-5 items-center justify-center rounded-full bg-black/60">
+          <MicOff className="size-3" />
+        </span>
+      )}
+    </div>
   )
 }
 
@@ -465,17 +781,27 @@ function speakerHelp() {
 
 function DeviceDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const calls = useCalls()
-  const [d, setD] = useState<{ inputs: MediaDeviceInfo[]; outputs: MediaDeviceInfo[]; input: string; output: string } | null>(null)
+  const [d, setD] = useState<{ inputs: MediaDeviceInfo[]; outputs: MediaDeviceInfo[]; cameras: MediaDeviceInfo[]; input: string; output: string; camera: string } | null>(null)
   useEffect(() => {
     if (open) void calls.devices().then(setD)
   }, [open, calls])
   const select = 'h-10 w-full rounded-md border border-line bg-surface px-3 text-[13.5px] outline-none focus:border-brand-500'
+  const cameras = calls.video && !touchDevice() ? (d?.cameras ?? []) : []
   return (
-    <Dialog layer="z-[69]" open={open} onClose={onClose} title="Microphone and speaker" size="sm" footer={<Button onClick={onClose}>Done</Button>}>
+    <Dialog layer="z-[69]" open={open} onClose={onClose} title={calls.video ? 'Camera, microphone and speaker' : 'Microphone and speaker'} size="sm" footer={<Button onClick={onClose}>Done</Button>}>
       {!d ? (
         <p className="text-[13px] text-ink-muted">Loading devices…</p>
       ) : (
         <div className="flex flex-col gap-3">
+          {cameras.length > 0 && (
+            <label className="flex flex-col gap-1 text-[13px] font-medium text-ink">
+              Camera
+              <select className={select} value={d.camera} onChange={(e) => (calls.setCamera(e.target.value), setD({ ...d, camera: e.target.value }))} data-testid="call-camera-select">
+                <option value="">Default</option>
+                {cameras.map((x) => <option key={x.deviceId} value={x.deviceId}>{x.label || 'Camera'}</option>)}
+              </select>
+            </label>
+          )}
           <label className="flex flex-col gap-1 text-[13px] font-medium text-ink">
             Microphone
             <select className={select} value={d.input} onChange={(e) => (calls.setInput(e.target.value), setD({ ...d, input: e.target.value }))}>

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
-import { ListTodo, MessageSquare, Phone, PhoneIncoming, PhoneMissed, PhoneOutgoing, Search, Users, X } from 'lucide-react'
+import { ListTodo, MessageSquare, Phone, PhoneIncoming, PhoneMissed, PhoneOutgoing, Search, Users, Video, X } from 'lucide-react'
 import { callsApi, type Call } from '../../api/calls'
 import { errorMessage } from '../../api/types'
 import { Avatar } from '../../components/ui/Avatar'
@@ -32,7 +32,8 @@ function describe(c: Call, meId: string | null) {
       : declined ? 'Declined'
         : outgoing && !c.answeredUtc ? (c.endReason === 'BUSY' ? 'Busy' : c.status === 'DECLINED' ? 'Declined' : 'No answer')
           : d ?? 'Ended'
-  return { name, id: others.length === 1 && !c.title ? others[0].id : null, outgoing, missed: missed || declined, what, group: c.type === 'GROUP' || !!c.title }
+  const video = c.media === 'VIDEO'
+  return { name, id: others.length === 1 && !c.title ? others[0].id : null, outgoing, missed: missed || declined, what: video ? `Video · ${what}` : what, group: c.type === 'GROUP' || !!c.title, video }
 }
 
 /** Calls tab of the Chat workspace: history, search, call again, open the chat. */
@@ -118,8 +119,8 @@ export function CallHistory({ onOpenChat }: { onOpenChat: (conversationId: strin
                       <button type="button" onClick={() => onOpenChat(c.conversationId!)} aria-label={`Open chat with ${d.name}`} title="Open chat" className="ios-icon-btn size-9">
                         <MessageSquare className="size-[19px]" />
                       </button>
-                      <button type="button" onClick={() => calls.start(c.conversationId!)} disabled={!!calls.active} aria-label={`Call ${d.name} again`} title="Call again" className="ios-icon-btn size-9" data-testid="call-again">
-                        <Phone className="size-[19px]" />
+                      <button type="button" onClick={() => calls.start(c.conversationId!, d.video && calls.video)} disabled={!!calls.active} aria-label={`${d.video && calls.video ? 'Video call' : 'Call'} ${d.name} again`} title={d.video && calls.video ? 'Video call again' : 'Call again'} className="ios-icon-btn size-9" data-testid="call-again">
+                        {d.video && calls.video ? <Video className="size-[20px]" /> : <Phone className="size-[19px]" />}
                       </button>
                     </>
                   )}
