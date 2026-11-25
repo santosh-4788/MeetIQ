@@ -52,7 +52,7 @@ ok.login = await tc('LA-01', 'New employee signs in with the employee code and t
     exec(`UPDATE auth.Users SET PasswordHash = '${firstHash}', MustChangePassword = 1, FailedLoginCount = 0, LockoutEndUtc = NULL WHERE Email = '${NEW.email}'`)
     const p = await newPage({ width: 1280, height: 800 })
     await p.goto('/login')
-    check((await p.getByTestId('login-stay-note').innerText()).includes('11:30 PM'), 'no "stay signed in" note')
+    check((await p.getByTestId('login-stay-note').innerText()).includes('while you use Connect'), 'no "stay signed in" note')
     await p.getByLabel('Official Email / Employee ID').fill(NEW.code)
     await p.getByLabel('Password', { exact: true }).fill(DEFAULT_PW)
     await p.getByRole('button', { name: 'Sign In' }).click()
@@ -73,16 +73,16 @@ ok.login = await tc('LA-01', 'New employee signs in with the employee code and t
     return 'code + default password → forced change → in; e-mail login works'
   })
 
-ok.persist = await tc('LA-02', 'Signed in stays signed in after closing and reopening the browser (until 23:30 IST)',
-  'session cookie is persistent and expires at the next 23:30 IST; a new browser with the saved cookies opens the dashboard without signing in', async () => {
+// 25 Nov 2026: no 23:30 sign-out any more; the sign-in lasts while used (10-day inactivity rule, room/session-inactivity.mjs).
+ok.persist = await tc('LA-02', 'Signed in stays signed in after closing and reopening the browser (no 23:30 sign-out)',
+  'session cookie is persistent well past tonight; a new browser with the saved cookies opens the dashboard without signing in', async () => {
     const p = await newPage({ width: 1280, height: 800 })
     await loginUI(p, EMP.email)
     const cookie = (await p.context().cookies()).find((c) => c.name === 'oic_session')
     check(cookie && cookie.expires > 0, 'session cookie ends when the browser closes')
     const until = new Date(cookie.expires * 1000)
     const ist = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }).format(until)
-    check(ist === '23:30', `cookie expires at ${ist} IST, not 23:30`)
-    check(until.getTime() - Date.now() <= 24 * 3600_000 + 60_000, 'cookie lasts longer than the next cutoff')
+    check(until.getTime() - Date.now() > 9 * 24 * 3600_000, `cookie ends too soon (${until.toISOString()})`)
     const state = await p.context().storageState()
     await p.context().browser().close()
     // "Reopen the browser": a fresh browser with only what was saved on disk.
@@ -93,7 +93,7 @@ ok.persist = await tc('LA-02', 'Signed in stays signed in after closing and reop
     check(!/\/login/.test(q.url()), 'sent back to sign in after reopening')
     await q.reload()
     check(!/\/login/.test(q.url()), 'sent back to sign in after a refresh')
-    return `persistent cookie until ${ist} IST; reopened browser stays signed in`
+    return `persistent cookie until ${until.toISOString().slice(0, 10)} (${ist} IST); reopened browser stays signed in`
   })
 
 // Esha on the dashboard (computer) and Esha in the Android app (phone size) for the popup tests.

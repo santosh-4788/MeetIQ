@@ -142,6 +142,21 @@ async function realMedia(name, P) {
     await shot(hema, `${name}-2-caller-in-call`)
     return `Esha sees ${await remoteVideo(esha)} px wide, Hema sees ${await remoteVideo(hema)} px wide`
   })
+  await scenario(name, 'V02b', 'Tap the small picture to make it big (and back); no controls over the faces', async () => {
+    const stage = esha.getByTestId('call-stage')
+    const controls = await esha.evaluate(() => [...document.querySelectorAll('[data-testid="call-panel"] video')].map((v) => v.controls || getComputedStyle(v).pointerEvents !== 'none'))
+    check(controls.length > 0 && controls.every((x) => !x), 'a call picture has controls or takes taps itself')
+    await esha.getByTestId('call-self-view').click()
+    await until(async () => (await stage.getAttribute('data-swapped')) === 'true', 'tapping my picture did not make it big', 5_000)
+    check((await esha.getByTestId('call-other-view').count()) === 1, "the colleague's picture is not in the corner")
+    await until(async () => esha.evaluate(() => (document.querySelector('[data-testid="call-other-view"] video')?.videoWidth ?? 0) > 0), "colleague's small picture is blank", 10_000)
+    await sleep(500); await shot(esha, `${name}-2b-swapped`)
+    await esha.getByTestId('call-other-view').click()
+    await until(async () => (await stage.getAttribute('data-swapped')) === 'false', 'tapping their picture did not swap back', 5_000)
+    check((await esha.getByTestId('call-self-view').count()) === 1, 'my picture is not back in the corner')
+    await until(async () => (await remoteVideo(esha)) > 0, 'colleague no longer shown big', 10_000)
+    return 'swapped and back'
+  })
   await scenario(name, 'V03', 'Camera off and on again (the other side sees "Camera off")', async () => {
     const cam = esha.getByTestId('call-panel').getByTestId('call-camera')
     await cam.click()
@@ -216,7 +231,7 @@ async function webkitUi(name, P) {
   })
   await scenario(name, 'W02', 'Chat header has the video button next to the phone button', async () => {
     await esha.goto('/chat')
-    await esha.getByTestId('chat-item').filter({ hasText: HOST.name }).first().click()
+    await esha.getByTestId('chat-item').filter({ has: esha.getByText(HOST.name, { exact: true }) }).first().click()
     const v = esha.getByTestId('chat-video-call'); await v.waitFor()
     check((await esha.getByTestId('chat-call').count()) === 1, 'phone button missing')
     const vb = await v.boundingBox(); const hb = await esha.getByTestId('chat-title').boundingBox()
@@ -288,6 +303,12 @@ async function group() {
     const tilesWithVideo = (p) => p.evaluate(() => [...document.querySelectorAll('[data-testid="call-tile"] video')].filter((v) => v.videoWidth > 0).length)
     for (const [who, p] of [['Hema', hema], ['Esha', esha], ['third', third]])
       await until(async () => (await p.getByTestId('call-tile').count()) === 3 && (await tilesWithVideo(p)) === 3, `${who} does not see 3 pictures`, 30_000)
+    // Tap a tile to make it big (others in a strip), tap it again to go back to the grid.
+    await third.getByTestId('call-tile').first().click()
+    await until(async () => (await third.locator('[data-testid="call-tile"][data-focused="true"]').count()) === 1 && (await third.getByTestId('call-strip').getByTestId('call-tile').count()) === 2, 'group: tapped tile not made big', 5_000)
+    await sleep(500); await shot(third, 'group-1b-phone-focused')
+    await third.locator('[data-testid="call-tile"][data-focused="true"]').click()
+    await until(async () => (await third.getByTestId('call-strip').count()) === 0 && (await third.getByTestId('call-tile').count()) === 3, 'group: did not go back to the grid', 5_000)
     await hema.getByTestId('call-panel').getByTestId('call-expand').click(); await sleep(1200)
     await shot(hema, 'group-2-computer-large'); await shot(third, 'group-2-phone'); await shot(esha, 'group-2-computer-card')
     await hema.getByTestId('call-panel').getByTestId('call-end-all').click()
@@ -305,7 +326,7 @@ async function history() {
     check(/Video ·/.test(first), `latest call does not say Video: ${first}`)
     check((await esha.getByTestId('call-history-item').first().getByRole('button', { name: /^Video call .* again$/ }).count()) === 1, 'no "video call again" button')
     await shot(esha, 'history-1-calls-tab')
-    await esha.goto('/chat'); await esha.getByTestId('chat-item').filter({ hasText: HOST.name }).first().click()
+    await esha.goto('/chat'); await esha.getByTestId('chat-item').filter({ has: esha.getByText(HOST.name, { exact: true }) }).first().click()
     await until(async () => /📹 (Group video call|Video call)/.test(await esha.getByTestId('chat-messages').innerText()), 'no "📹 Video call" line in the chat', 10_000)
     await shot(esha, 'history-2-chat-line')
   })

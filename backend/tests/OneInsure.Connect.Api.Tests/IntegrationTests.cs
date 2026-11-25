@@ -517,16 +517,14 @@ public sealed class IntegrationTests(ApiFixture fx)
     }
 
     [Fact]
-    public async Task Sessions_have_no_idle_timeout_and_end_at_the_next_daily_logout()
+    public async Task Sessions_have_no_short_idle_timeout_and_no_daily_logout_only_the_10_day_inactivity_limit()
     {
+        // 25 Nov 2026 policy: the daily 23:30 sign-out is off; a session ends only after 10 days without activity.
         var c = await SignedIn("mthird@test.invalid");
         var s = await Json(await c.Http.GetAsync("/api/v1/auth/session"));
-        Assert.Equal(0, s.GetProperty("idleMinutes").GetInt32());
-        var daily = s.GetProperty("dailyLogoutUtc").GetDateTime();
-        Assert.Equal(daily, s.GetProperty("absoluteExpiryUtc").GetDateTime(), TimeSpan.FromSeconds(1));
-        Assert.Equal(daily, s.GetProperty("idleExpiresUtc").GetDateTime(), TimeSpan.FromSeconds(1)); // no earlier idle cut-off
-        var ist = TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(daily, DateTimeKind.Utc), TimeZoneInfo.FindSystemTimeZoneById("India Standard Time"));
-        Assert.Equal(new TimeSpan(23, 30, 0), ist.TimeOfDay);
+        Assert.Equal(10 * 1440, s.GetProperty("idleMinutes").GetInt32());
+        Assert.Equal(JsonValueKind.Null, s.GetProperty("dailyLogoutUtc").ValueKind);
+        Assert.Equal(DateTime.UtcNow.AddDays(10), s.GetProperty("idleExpiresUtc").GetDateTime().ToUniversalTime(), TimeSpan.FromMinutes(2));
         // Simulate 3 hours without any request: the session is still valid (it used to expire after 30 idle minutes).
         await Exec("UPDATE auth.UserSessions SET LastSeenUtc = DATEADD(HOUR, -3, SYSUTCDATETIME()), CreatedUtc = CASE WHEN CreatedUtc < DATEADD(HOUR, -3, SYSUTCDATETIME()) THEN CreatedUtc ELSE SYSUTCDATETIME() END WHERE UserId = (SELECT UserId FROM auth.Users WHERE Email = N'mthird@test.invalid') AND RevokedUtc IS NULL");
         Assert.Equal(HttpStatusCode.OK, (await c.Http.GetAsync("/api/v1/auth/me")).StatusCode);

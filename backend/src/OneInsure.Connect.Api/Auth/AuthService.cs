@@ -181,13 +181,25 @@ public sealed class AuthService(Db db, Passwords passwords, IClock clock, IOptio
     async Task<(string Token, DateTime? PersistentUntil)> CreateSessionAsync(IDbConnection c, long userId, bool rememberMe, ClientInfo client)
     {
         var now = clock.UtcNow;
-        // Session policy (12 Nov 2026): no idle sign-out during the working day; every employee session ends at the next daily
-        // logout (23:30 IST). Only when the daily logout is switched off do the fixed absolute limits apply.
+        var token = Tokens.New();
+        // 25 Nov 2026 policy: no daily 23:30 sign-out. A session lasts while it is used and ends after Security:InactivityDays
+        // (10) days without activity (ExpiresUtc = LastActivityUtc + 10 days, checked on every request). The cookie is
+        // persistent, so closing the browser or restarting the PC keeps the sign-in.
+        if (Sec.InactivityDays > 0)
+        {
+            var max = now.AddDays(Math.Max(Sec.SessionMaxDays, Sec.InactivityDays));
+            var until = now.AddDays(Sec.InactivityDays);
+            await c.ExecuteAsync("""
+                INSERT auth.UserSessions (SessionId, TokenHash, UserId, CreatedUtc, LastSeenUtc, LastActivityUtc, ExpiresUtc, AbsoluteExpiryUtc, IpAddress, UserAgent)
+                VALUES (NEWID(), @hash, @userId, @now, @now, @now, @exp, @abs, @ip, @ua)
+                """, new { hash = Tokens.Hash(token), userId, now, exp = until, abs = max, ip = client.Ip, ua = client.UserAgent });
+            return (token, max);
+        }
+        // Earlier policy (kept for Security:InactivityDays = 0): the daily logout, or the fixed absolute limits.
         var nightly = daily.NextCutoffUtc(now);
         var absolute = nightly is { } cutoff ? cutoff
             : rememberMe ? now.AddDays(Sec.RememberMeDays) : now.AddHours(Sec.SessionAbsoluteHours);
         var idle = Sec.SessionIdleMinutes > 0 ? now.AddMinutes(Sec.SessionIdleMinutes) : absolute;
-        var token = Tokens.New();
         await c.ExecuteAsync("""
             INSERT auth.UserSessions (SessionId, TokenHash, UserId, CreatedUtc, LastSeenUtc, ExpiresUtc, AbsoluteExpiryUtc, IpAddress, UserAgent)
             VALUES (NEWID(), @hash, @userId, @now, @now, @exp, @abs, @ip, @ua)

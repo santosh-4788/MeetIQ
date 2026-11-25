@@ -17,6 +17,8 @@ export function LoginPage() {
   const location = useLocation()
   const { signIn } = useAuth()
   const from = (location.state as { from?: string } | null)?.from ?? '/dashboard'
+  // 25 Nov 2026: signed out after 10 days without activity.
+  const inactive = new URLSearchParams(location.search).get('expired') === 'inactive'
 
   const [login, setLogin] = useState('')
   const [password, setPassword] = useState('')
@@ -81,6 +83,9 @@ export function LoginPage() {
         </div>
 
         <form onSubmit={onSubmit} noValidate className="flex flex-col gap-4.5 short:gap-4">
+          {inactive && !formError && (
+            <div data-testid="login-inactive-notice"><Alert tone="warning">Your session has expired due to 10 days of inactivity. Please log in again.</Alert></div>
+          )}
           {formError && <Alert tone="danger">{formError}</Alert>}
           <TextField
             ref={loginRef}
@@ -116,7 +121,7 @@ export function LoginPage() {
             error={errors.password}
           />
           <div className="flex items-center justify-between">
-            <span className="text-[12.5px] text-ink-muted" data-testid="login-stay-note">You stay signed in until 11:30 PM</span>
+            <span className="text-[12.5px] text-ink-muted" data-testid="login-stay-note">You stay signed in while you use Connect</span>
             <Link to="/forgot-password" className="text-[13px] font-semibold text-brand-700 hover:text-brand-500 hover:underline">
               Forgot password?
             </Link>

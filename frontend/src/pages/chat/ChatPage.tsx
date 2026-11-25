@@ -333,7 +333,8 @@ export default function ChatPage() {
               </button>
             </div>
           </div>
-          <h1 className="ios-large-title mt-0.5">{SECTION_LABEL[section]}</h1>
+          {/* 25 Nov 2026: the large "Chats" / "Calls" title is no longer shown (kept for screen readers only). */}
+          <h1 className="sr-only">{SECTION_LABEL[section]}</h1>
           {calls.enabled && <div className="mt-2.5">{tabs}</div>}
         </div>
         {section === 'calls' && calls.enabled ? (

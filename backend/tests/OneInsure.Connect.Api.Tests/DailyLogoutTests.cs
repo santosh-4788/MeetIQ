@@ -81,7 +81,8 @@ public sealed class DailyLogoutApiTests(ApiFixture fx)
         var info = await Json(await admin.Http.GetAsync("/api/v1/auth/session"));
         Assert.Equal("23:30 Asia/Kolkata", info.GetProperty("dailyLogoutDescription").GetString());
         Assert.False(info.GetProperty("dailyLogoutTest").GetBoolean());
-        Assert.Equal(18, info.GetProperty("dailyLogoutUtc").GetDateTime().ToUniversalTime().Hour); // 23:30 IST = 18:00 UTC
+        // 25 Nov 2026: the daily 23:30 sign-out is switched off (replaced by the 10-day inactivity sign-out).
+        Assert.Equal(JsonValueKind.Null, info.GetProperty("dailyLogoutUtc").ValueKind);
 
         // Employees cannot use the test mode.
         Assert.Equal(HttpStatusCode.Forbidden, (await other.PostAsync("/api/v1/admin/ops/daily-logout/test", new { minutes = 1 })).StatusCode);

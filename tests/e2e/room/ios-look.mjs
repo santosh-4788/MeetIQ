@@ -65,7 +65,7 @@ for (const [name, page, phone] of [['desktop', desk, false], ['android', android
   await tc(`IOS-${name}-1`, `Chat list and conversation in the iOS look (${name})`, 'large title, segmented control, search, bubbles with tails, composer; no sideways scrolling', async () => {
     await page.goto('/chat')
     await page.getByTestId('chat-page').waitFor()
-    await page.locator('.ios-large-title').first().waitFor()
+    await page.getByTestId('chat-page').waitFor()
     await page.getByTestId('chat-section-calls').waitFor()
     check(await page.locator('.ios-seg').count() > 0, 'no segmented control')
     await shot(page, `${name}-1-list`)

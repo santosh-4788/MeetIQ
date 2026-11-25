@@ -10,11 +10,12 @@ import { useToast } from '../../components/ui/Toast'
 import { cn } from '../../lib/cn'
 import { presenceColor, presenceLabel, presenceText } from './chatUtils'
 
-export function PresenceDot({ presence, className }: { presence: Presence | null | undefined; className?: string }) {
+export function PresenceDot({ presence, className, px }: { presence: Presence | null | undefined; className?: string; px?: number }) {
   if (!presence) return null
   return (
     <span
-      className={cn('block size-3 rounded-full ring-2 ring-surface', presenceColor[presence.state], className)}
+      className={cn('block size-3 rounded-full ring-2 ring-surface', px !== undefined && px < 10 && 'ring-[1.5px]', presenceColor[presence.state], className)}
+      style={px !== undefined ? { width: px, height: px } : undefined}
       title={presenceLabel[presence.state]}
       aria-label={presenceLabel[presence.state]}
       role="img"
@@ -36,7 +37,8 @@ export function ConversationAvatar({ c, size = 44 }: { c: Pick<Conversation, 'ty
   return (
     <span className="relative inline-flex shrink-0">
       <Avatar name={c.name || '?'} userId={c.type === 'DIRECT' ? c.other?.id : null} size={size} />
-      <PresenceDot presence={c.other?.presence} className="absolute right-0 bottom-0" />
+      {/* 25 Nov 2026: the dot follows the picture size (8 px on the 30 px header picture, 11 px on the 50 px list one). */}
+      <PresenceDot presence={c.other?.presence} className="absolute right-0 bottom-0" px={Math.round(Math.max(8, size * 0.22))} />
     </span>
   )
 }

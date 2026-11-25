@@ -28,7 +28,7 @@ public sealed class DailyLogoutOptions
 /// Test mode: an administrator (admin.ops) can schedule a cutoff a few minutes ahead FOR THEIR OWN ACCOUNT ONLY
 /// (POST /admin/ops/daily-logout/test). It never changes the configured time or anyone else's session, and is kept in memory only.
 /// </summary>
-public sealed class DailyLogoutService(Db db, IClock clock, IOptionsMonitor<DailyLogoutOptions> options, ILogger<DailyLogoutService> log) : BackgroundService
+public sealed class DailyLogoutService(Db db, IClock clock, IOptionsMonitor<DailyLogoutOptions> options, ILogger<DailyLogoutService> log, IOptions<SecurityOptions>? security = null) : BackgroundService
 {
     static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(30);
     readonly ConcurrentDictionary<long, DateTime> testCutoffs = new();
@@ -92,7 +92,7 @@ public sealed class DailyLogoutService(Db db, IClock clock, IOptionsMonitor<Dail
 
     protected override async Task ExecuteAsync(CancellationToken stop)
     {
-        log.LogInformation("Daily logout: {Enabled} at {Time} ({Zone}).", O.Enabled ? "enabled" : "disabled", O.Time, O.TimeZoneId);
+        log.LogInformation("Daily logout: {Enabled} at {Time} ({Zone}). Inactivity sign-out: {Days} day(s).", O.Enabled ? "enabled" : "disabled", O.Time, O.TimeZoneId, security?.Value.InactivityDays ?? 0);
         while (!stop.IsCancellationRequested)
         {
             try { await RunOnceAsync(stop); }
@@ -122,6 +122,21 @@ public sealed class DailyLogoutService(Db db, IClock clock, IOptionsMonitor<Dail
                 log.LogInformation("Daily logout: {Count} session(s) ended (cutoff {Cutoff:O}).", n, cutoff);
                 await Audit.WriteAsync(c, "SYSTEM", null, "SESSIONS_DAILY_LOGOUT", "Session", null,
                     $"Daily security reset: {n} portal session(s) ended at the {Describe()} cutoff", null, newValues: new { count = n, cutoffUtc = cutoff });
+            }
+        }
+        // 25 Nov 2026: sessions unused for Security:InactivityDays days are recorded as ended (they are already refused on
+        // every request because ExpiresUtc has passed).
+        if (security?.Value.InactivityDays > 0)
+        {
+            var n = await c.ExecuteAsync("""
+                UPDATE auth.UserSessions SET RevokedUtc = @now, RevokedReason = 'INACTIVITY'
+                WHERE RevokedUtc IS NULL AND ExpiresUtc <= @now AND AbsoluteExpiryUtc > @now AND LastActivityUtc IS NOT NULL
+                """, new { now });
+            if (n > 0)
+            {
+                total += n;
+                await Audit.WriteAsync(c, "SYSTEM", null, "SESSIONS_INACTIVITY_LOGOUT", "Session", null,
+                    $"{n} portal session(s) ended after {security.Value.InactivityDays} days without activity", null, newValues: new { count = n });
             }
         }
         foreach (var (userId, at) in testCutoffs.ToArray())
@@ -159,6 +174,27 @@ public static class DailyLogoutEndpoints
 {
     public sealed record TestInput(int Minutes);
 
+    static async Task<object> SessionFacts(System.Data.IDbConnection c, HttpContext ctx, DailyLogoutService daily, SecurityOptions sec, DateTime now)
+    {
+        var s = await c.QuerySingleOrDefaultAsync<(DateTime ExpiresUtc, DateTime AbsoluteExpiryUtc, DateTime? LastActivityUtc)?>(
+            "SELECT ExpiresUtc, AbsoluteExpiryUtc, LastActivityUtc FROM auth.UserSessions WHERE SessionId = @id", new { id = ctx.User.SessionId() });
+        var (next, test) = daily.NextForUser(ctx.User.UserId(), now);
+        return new
+        {
+            serverNowUtc = now,
+            // With inactivity sign-out on, "idle" is the inactivity limit (10 days) in minutes.
+            idleMinutes = sec.InactivityDays > 0 ? sec.InactivityDays * 1440 : sec.SessionIdleMinutes,
+            inactivityDays = sec.InactivityDays,
+            lastActivityUtc = s?.LastActivityUtc,
+            idleExpiresUtc = s?.ExpiresUtc,
+            absoluteExpiryUtc = s?.AbsoluteExpiryUtc,
+            dailyLogoutUtc = next,
+            dailyLogoutTest = test,
+            dailyLogoutDescription = daily.Describe(),
+            warningMinutes = daily.WarningMinutes,
+        };
+    }
+
     public static RouteGroupBuilder MapDailyLogoutEndpoints(this RouteGroupBuilder api)
     {
         // The portal's session facts: when it ends (idle / absolute / daily reset) and the server's clock, so the browser can warn
@@ -167,20 +203,28 @@ public static class DailyLogoutEndpoints
         {
             var now = clock.UtcNow;
             using var c = await db.OpenAsync(ct);
-            var s = await c.QuerySingleOrDefaultAsync<(DateTime ExpiresUtc, DateTime AbsoluteExpiryUtc)?>(
-                "SELECT ExpiresUtc, AbsoluteExpiryUtc FROM auth.UserSessions WHERE SessionId = @id", new { id = ctx.User.SessionId() });
-            var (next, test) = daily.NextForUser(ctx.User.UserId(), now);
-            return Results.Ok(new
+            return Results.Ok(await SessionFacts(c, ctx, daily, sec.Value, now));
+        }).RequireSession().WithMetadata(new AllowPendingPasswordChangeAttribute());
+
+        // 25 Nov 2026: the user did something (click, typing, tap, page change; the portal sends this at most every couple of
+        // minutes). Moves the inactivity deadline to now + InactivityDays and renews the persistent cookie with it.
+        api.MapPost("/auth/activity", async (HttpContext ctx, DailyLogoutService daily, IClock clock, Db db, IOptions<SecurityOptions> sec, CancellationToken ct) =>
+        {
+            var now = clock.UtcNow;
+            using var c = await db.OpenAsync(ct);
+            if (sec.Value.InactivityDays > 0)
             {
-                serverNowUtc = now,
-                idleMinutes = sec.Value.SessionIdleMinutes,
-                idleExpiresUtc = s?.ExpiresUtc,
-                absoluteExpiryUtc = s?.AbsoluteExpiryUtc,
-                dailyLogoutUtc = next,
-                dailyLogoutTest = test,
-                dailyLogoutDescription = daily.Describe(),
-                warningMinutes = daily.WarningMinutes,
-            });
+                var abs = await c.ExecuteScalarAsync<DateTime>("""
+                    UPDATE auth.UserSessions
+                    SET LastActivityUtc = @now, LastSeenUtc = @now,
+                        ExpiresUtc = CASE WHEN @until < AbsoluteExpiryUtc THEN @until ELSE AbsoluteExpiryUtc END
+                    OUTPUT inserted.AbsoluteExpiryUtc
+                    WHERE SessionId = @id AND RevokedUtc IS NULL
+                    """, new { now, until = now.AddDays(sec.Value.InactivityDays), id = ctx.User.SessionId() });
+                if (abs != default && ctx.Request.Cookies.TryGetValue(Cookies.Session, out var token) && !string.IsNullOrEmpty(token))
+                    Cookies.SetSession(ctx.Response, sec.Value, token, abs);
+            }
+            return Results.Ok(await SessionFacts(c, ctx, daily, sec.Value, now));
         }).RequireSession().WithMetadata(new AllowPendingPasswordChangeAttribute());
 
         var ops = api.MapGroup("/admin/ops/daily-logout").RequirePermission("admin.ops");

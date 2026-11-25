@@ -442,3 +442,15 @@ html.oic-chat-locked body {
     height: calc(100dvh - 4rem - 20px);
   }
 }
+
+/* 25 Nov 2026: call pictures never show the browser's own video controls. iPhone Safari (notably in Low Power Mode)
+   drew a play/pause button over the face in the small self view. */
+.oic-call-video::-webkit-media-controls,
+.oic-call-video::-webkit-media-controls-panel,
+.oic-call-video::-webkit-media-controls-play-button,
+.oic-call-video::-webkit-media-controls-start-playback-button,
+.oic-call-video::-webkit-media-controls-overlay-play-button {
+  display: none !important;
+  -webkit-appearance: none;
+  opacity: 0 !important;
+}

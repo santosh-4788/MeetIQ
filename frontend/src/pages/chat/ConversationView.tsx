@@ -687,7 +687,7 @@ export function ConversationView({
         data-testid="chat-view"
       >
         {/* Header */}
-        <header className="ios-bar ios-hairline-b relative z-10 flex h-[56px] shrink-0 items-center gap-1 px-1.5 max-md:h-[74px] sm:px-3">
+        <header className="ios-bar ios-hairline-b relative z-10 flex h-[56px] shrink-0 items-center gap-1 px-1.5 max-md:h-auto max-md:min-h-[74px] max-md:py-1 sm:px-3">
           <button type="button" onClick={onBack} aria-label="Back to chats" className="flex h-11 shrink-0 items-center pr-1 text-[17px] text-[var(--ios-blue)] active:opacity-50 md:hidden" data-testid="chat-back">
             <ChevronLeft className="size-[30px]" strokeWidth={2.2} /> <span className="-ml-1 max-[380px]:hidden">Chats</span>
           </button>

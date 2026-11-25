@@ -8,7 +8,22 @@ import { DEMO_MODE } from '../config'
 import { ConnectMark } from '../components/brand/ConnectLogo'
 
 type Status = 'loading' | 'authenticated' | 'anonymous'
-export type EndReason = 'expired' | 'daily'
+export type EndReason = 'expired' | 'daily' | 'inactive'
+
+/** 25 Nov 2026: where an inactivity sign-out lands (the sign-in page, with the reason shown above the form). */
+export const INACTIVE_LOGIN_PATH = '/login?expired=inactive'
+
+/** All tabs share one sign-in: the tab that learns it ended for inactivity tells the others (for 10 minutes). */
+const INACTIVE_KEY = 'oic:ended-inactive'
+const markInactive = (on: boolean) => {
+  try {
+    if (on) localStorage.setItem(INACTIVE_KEY, String(Date.now()))
+    else localStorage.removeItem(INACTIVE_KEY)
+  } catch { /* storage blocked: this tab only */ }
+}
+const recentlyInactive = () => {
+  try { return Date.now() - Number(localStorage.getItem(INACTIVE_KEY) ?? 0) < 10 * 60_000 } catch { return false }
+}
 
 /** Window event that counts as user activity for the idle sign-out (dispatched by the video room while connected). */
 export const ACTIVITY_EVENT = 'oic:activity'
@@ -21,8 +36,8 @@ const readLastActivity = () => {
 const writeLastActivity = (t: number) => {
   try { localStorage.setItem(LAST_ACTIVITY_KEY, String(t)) } catch { /* private mode: per-tab only */ }
 }
-/** Real activity slides the server's idle window too (it only counts API calls), at most this often. */
-const SERVER_TOUCH_MS = 5 * 60_000
+/** Real activity (clicks, typing, page changes) is reported to the server (POST /auth/activity) at most this often. */
+const SERVER_TOUCH_MS = 2 * 60_000
 
 // Meeting presence: while this tab is in a meeting, an ended portal session must not navigate away (that would drop the
 // call). Media does not depend on the portal session; host controls simply need a fresh sign-in.
@@ -69,6 +84,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .then((u) => {
         if (!alive) return
         setUnreachable(null)
+        // Signed out because another tab already found the session ended for inactivity: same message here.
+        if (!u && recentlyInactive()) {
+          setEndReason('inactive')
+          setExpired(true)
+        }
         setUser(u)
         setStatus(u ? 'authenticated' : 'anonymous')
       })
@@ -82,6 +102,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [attempt])
 
   const signIn = useCallback((u: UserSummary) => {
+    markInactive(false)
     setExpired(false)
     setUser(u)
     setStatus('authenticated')
@@ -101,7 +122,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (DEMO_MODE || statusRef.current !== 'authenticated') return
     lastTouch.current = Date.now()
     const asked = Date.now()
-    sessionApi.get().then((s) => {
+    // Reporting activity also returns the session facts (25 Nov 2026: it moves the 10-day inactivity deadline).
+    sessionApi.activity().then((s) => {
       skew.current = Date.parse(s.serverNowUtc) - (asked + Date.now()) / 2
       setSession(s)
     }).catch(() => undefined) // a 401 here goes through the normal session-ended path
@@ -133,13 +155,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setLostInMeeting(reason)
       return
     }
-    if (reason === 'daily') void authApi.logout().catch(() => undefined) // clears the cookie; the server already ended the session
+    if (reason !== 'expired') void authApi.logout().catch(() => undefined) // clears the cookie; the server already ended the session
     setEndReason(reason)
-    // RequireAuth sends the user to /session-expired (not /login) while this flag is set.
+    // RequireAuth sends the user to /session-expired (or, after inactivity, the sign-in page) while this flag is set.
     setExpired(true)
     setUser(null)
     setStatus('anonymous')
-    navigate(reason === 'daily' ? '/session-expired?reason=daily' : '/session-expired', { replace: true })
+    navigate(reason === 'daily' ? '/session-expired?reason=daily' : reason === 'inactive' ? INACTIVE_LOGIN_PATH : '/session-expired', { replace: true })
   }, [navigate])
 
   const dailyDue = useCallback(() => {
@@ -147,13 +169,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return Number.isFinite(at) && Date.now() + skew.current >= at - 5_000
   }, [session])
 
-  // The idle limit comes from the server (Security:SessionIdleMinutes); 0 = no idle sign-out (the 12 Nov 2026 policy - only
-  // the 23:30 IST daily logout ends a session). Nothing runs until the session info has loaded.
+  // The idle limit comes from the server: since 25 Nov 2026 the 10-day inactivity limit (Security:InactivityDays), shared by
+  // all tabs of this browser. The server enforces it too; this only signs the open tab out on time. Nothing runs until the
+  // session info has loaded.
   const idleMinutes = session?.idleMinutes ?? 0
+  const inactivityRule = (session?.inactivityDays ?? 0) > 0
   useIdleTimeout(
     status === 'authenticated' && idleMinutes > 0,
     idleMinutes,
-    () => (inMeeting() ? undefined : void signOut('expired')),
+    () => (inMeeting() ? undefined : inactivityRule ? (markInactive(true), endSession('inactive')) : void signOut('expired')),
     () => {
       if (Date.now() - lastTouch.current > SERVER_TOUCH_MS) refreshSession()
     },
@@ -162,7 +186,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // An API call answered 401: the server-side session is gone (expired, daily reset, revoked from another device, password
   // reset, account deactivated). Leave the protected pages instead of showing them as broken - unless a meeting is running.
   useEffect(() => {
-    const onEnded = () => endSession(dailyDue() ? 'daily' : 'expired')
+    const onEnded = (e: Event) => {
+      if ((e as CustomEvent<string>).detail === 'SESSION_INACTIVE' || recentlyInactive()) {
+        markInactive(true)
+        // Also on opening the portal (still 'loading'): go to the sign-in page with the inactivity message.
+        if (statusRef.current === 'authenticated') endSession('inactive')
+        else {
+          void authApi.logout().catch(() => undefined) // removes the old sign-in cookie
+          setEndReason('inactive')
+          setExpired(true)
+        }
+        return
+      }
+      endSession(dailyDue() ? 'daily' : 'expired')
+    }
     window.addEventListener(SESSION_ENDED, onEnded)
     return () => window.removeEventListener(SESSION_ENDED, onEnded)
   }, [endSession, dailyDue])
@@ -357,10 +394,11 @@ export function FullScreenLoader() {
 }
 
 export function RequireAuth() {
-  const { status, user, expired } = useAuth()
+  const { status, user, expired, endReason } = useAuth()
   const location = useLocation()
   if (status === 'loading') return <FullScreenLoader />
-  if (status === 'anonymous') return <Navigate to={expired ? '/session-expired' : '/login'} replace state={{ from: location.pathname }} />
+  if (status === 'anonymous')
+    return <Navigate to={expired ? (endReason === 'inactive' ? INACTIVE_LOGIN_PATH : '/session-expired') : '/login'} replace state={{ from: location.pathname }} />
   // Survives reloads and new tabs: the server reports the flag on every /auth/me (and refuses other APIs meanwhile).
   if (user?.mustChangePassword) return <Navigate to="/change-password" replace state={{ forced: true }} />
   return <Outlet />

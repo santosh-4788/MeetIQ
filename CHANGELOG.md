@@ -1,5 +1,42 @@
 # Changelog
 
+## 25 Nov 2026, 14:36–14:40 IST — DEPLOYED: 10-day inactivity sign-out (no more 23:30), video call UX, chat header and list fixes
+
+- **Sessions:**
+  - The daily 23:30 IST sign-out is switched off (`Security:DailyLogout:Enabled = false`; the code stays, as does the admin test mode).
+  - A session now ends after **10 days without activity** (`Security:InactivityDays = 10`, upper limit `SessionMaxDays = 365`).
+  - `auth.UserSessions.LastActivityUtc` (V037), with `ExpiresUtc = LastActivityUtc + 10 days`, is checked by the server on every request.
+  - Activity = clicks, typing, taps, page changes and being in a meeting, reported by the portal at most every 2 minutes through `POST /auth/activity`. That call also renews the persistent cookie. Sign-in counts too. Background requests (polling, live updates) do not extend it.
+  - An expired session answers `401 SESSION_INACTIVE` ("Your session has expired due to 10 days of inactivity. Please log in again.") and is recorded `RevokedReason = 'INACTIVITY'`. The background sweep records others the same way.
+  - The portal goes to the sign-in page with that message in every open tab and clears the old cookie.
+  - The sign-in page note now reads "You stay signed in while you use Connect".
+  - The 13 sessions open at deploy were moved to the new rule (deadline = last seen + 10 days), so nobody was signed out at 23:30.
+  - The production setting changed in `deployapiappsettings.json` (backup copy in the backup folder).
+- **Video calls:**
+  - No browser play/pause button over the faces (iPhone Low Power Mode).
+  - Tap the small picture to swap it with the big one (and back).
+  - Group calls: tap a tile to make it big, with the others in a strip; tap it again for the grid.
+- **Chat:**
+  - Phone header grows to fit, so the picture is no longer cut off at the top.
+  - Status dots scale with the picture (8 px in the header).
+  - The large "Chats" / "Calls" title under "Available" is removed (kept for screen readers); the Chats / Calls switch is unchanged.
+- **Tests:**
+  - backend 163/163 (new `InactivityLogoutTests`; old-policy tests updated);
+  - new `room/session-inactivity.mjs` 18/18 (Chrome, iPhone size, Safari engine; two tabs);
+  - `room/browsers.mjs` 104/104, `room/chat-video.mjs` 69/69 + 14/14 (swap, group focus), `login-and-alerts` 7/7, `ios-look` 9/9.
+- **Deploy:**
+  - pre-check: 0 live meetings, recordings or calls;
+  - backup `deploy_backup-20261125-143628` (api incl. appsettings, frontend-dist, git diff) + `Oneinsure_v_pre-inactivity-20261125-143628.bak`;
+  - V037 alone;
+  - settings;
+  - self-contained API swap (4 s down);
+  - `npm run build`.
+- **Rollback:**
+  - restore `appsettings.json` and `api` from the backup;
+  - restart MeetIQApi;
+  - copy `frontend-dist` back;
+  - run `database/rollback/V037__session_inactivity.rollback.sql` (or restore the .bak).
+
 ## 25 Nov 2026, ~13:00 IST — DEPLOYED: phone spacing fixes, call → video order; video calls switched ON
 
 - **Phones (reported on iPhone Chrome):**

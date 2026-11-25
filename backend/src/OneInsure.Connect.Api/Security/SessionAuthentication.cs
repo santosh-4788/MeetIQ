@@ -73,14 +73,41 @@ public sealed class SessionAuthenticationHandler(
               AND u.IsActive = 1 AND u.IsLocked = 0
             """, new { hash = Tokens.Hash(token), now });
         if (row is null)
+        {
+            // 25 Nov 2026: tell the portal when the session ended because it was not used for InactivityDays days, so the
+            // sign-in page can say so. The session is marked ended (reason INACTIVITY). The cookie is NOT removed here: every
+            // request still carrying it (several run in parallel) gets the same answer; the portal signs out (clearing it)
+            // once it has shown the message. The token itself is useless: the session is ended on the server.
+            if (security.Value.InactivityDays > 0)
+            {
+                var ended = await c.ExecuteAsync("""
+                    UPDATE auth.UserSessions SET RevokedUtc = @now, RevokedReason = 'INACTIVITY'
+                    WHERE TokenHash = @hash AND RevokedUtc IS NULL AND ExpiresUtc <= @now AND AbsoluteExpiryUtc > @now
+                    """, new { hash = Tokens.Hash(token), now });
+                var inactive = ended > 0 || await c.ExecuteScalarAsync<int>(
+                    "SELECT COUNT(*) FROM auth.UserSessions WHERE TokenHash = @hash AND RevokedReason = 'INACTIVITY'", new { hash = Tokens.Hash(token) }) > 0;
+                if (inactive)
+                {
+                    Context.Items[InactiveKey] = true;
+                    return AuthenticateResult.Fail("Session ended after a period of inactivity.");
+                }
+            }
             return AuthenticateResult.Fail("Session invalid or expired.");
+        }
         // Daily security reset (e.g. 23:30 IST): a session from before the latest cutoff ends at the cutoff itself, not only when
         // the background sweep marks it revoked a few seconds later.
         if (daily.EffectiveCutoffUtc(row.UserId, now) is { } cutoff && row.CreatedUtc < cutoff)
             return AuthenticateResult.Fail("Session ended by the daily logout.");
 
+        // Inactivity policy: every request updates "last seen" (at most once a minute); only real activity (POST /auth/activity)
+        // moves the inactivity deadline, so background polling cannot keep an unused session alive.
+        if (security.Value.InactivityDays > 0)
+        {
+            if (now - row.LastSeenUtc > TimeSpan.FromMinutes(1))
+                await c.ExecuteAsync("UPDATE auth.UserSessions SET LastSeenUtc = @now WHERE SessionId = @id", new { now, id = row.SessionId });
+        }
         // Slide the idle window at most once a minute to keep writes low.
-        if (now - row.LastSeenUtc > TimeSpan.FromMinutes(1))
+        else if (now - row.LastSeenUtc > TimeSpan.FromMinutes(1))
         {
             // SessionIdleMinutes = 0: no idle timeout - the session simply lasts until its absolute expiry (the daily logout).
             var idle = security.Value.SessionIdleMinutes > 0 ? now.AddMinutes(security.Value.SessionIdleMinutes) : row.AbsoluteExpiryUtc;
@@ -99,8 +126,13 @@ public sealed class SessionAuthenticationHandler(
         return AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(new ClaimsIdentity(claims, SessionClaims.Scheme)), SessionClaims.Scheme));
     }
 
+    internal const string InactiveKey = "oic:session-inactive";
+
     protected override Task HandleChallengeAsync(AuthenticationProperties properties) =>
-        Problems.WriteAsync(Context, 401, "UNAUTHORIZED", "Please sign in.");
+        Context.Items.ContainsKey(InactiveKey)
+            ? Problems.WriteAsync(Context, 401, "SESSION_INACTIVE",
+                $"Your session has expired due to {security.Value.InactivityDays} days of inactivity. Please log in again.")
+            : Problems.WriteAsync(Context, 401, "UNAUTHORIZED", "Please sign in.");
 
     protected override Task HandleForbiddenAsync(AuthenticationProperties properties) =>
         Problems.WriteAsync(Context, 403, "FORBIDDEN", "You do not have permission for this action.");

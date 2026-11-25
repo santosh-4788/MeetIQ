@@ -14,7 +14,7 @@ import { Dialog } from '../../components/ui/Overlay'
 import { useToast } from '../../components/ui/Toast'
 import { cn } from '../../lib/cn'
 import { useChat } from './ChatProvider'
-import { matchesIdentity, useCalls, type ActiveCall, type VideoFeed } from './CallProvider'
+import { matchesIdentity, useCalls, type ActiveCall } from './CallProvider'
 import { PresenceDot, usePeopleSearch } from './ChatParts'
 import { usePhone } from './usePhone'
 import './chat.css'
@@ -551,17 +551,28 @@ function VideoView({ track, mirror, fit, testId }: { track: VideoTrack; mirror?:
     const el = ref.current
     if (!el) return
     track.attach(el)
+    // iPhone Low Power Mode can hold a video paused until the next tap anywhere: start it again then.
+    const resume = () => {
+      if (el.paused) void el.play().catch(() => {})
+    }
+    document.addEventListener('pointerdown', resume, true)
     return () => {
+      document.removeEventListener('pointerdown', resume, true)
       track.detach(el)
     }
   }, [track])
+  // 25 Nov 2026: no browser controls on call pictures (iPhone Safari drew a pause button over the face). The picture
+  // never takes taps itself (pointer-events-none): its box handles them (tap to make it the big picture).
   return (
     <video
       ref={ref}
       autoPlay
       playsInline
       muted
-      className={cn('absolute inset-0 size-full bg-black', fit === 'cover' ? 'object-cover' : 'object-contain', mirror && '-scale-x-100')}
+      controls={false}
+      disablePictureInPicture
+      disableRemotePlayback
+      className={cn('oic-call-video pointer-events-none absolute inset-0 size-full bg-black', fit === 'cover' ? 'object-cover' : 'object-contain', mirror && '-scale-x-100')}
       data-testid={testId}
     />
   )
@@ -582,6 +593,8 @@ function NoVideo({ p, big, label }: { p: { id: string; name: string } | undefine
  * the call is still ringing, like FaceTime). Groups: a grid with a tile for everyone, me included.
  */
 function VideoStage({ a, meId, phone, fit, large }: { a: ActiveCall; meId: string | null; phone: boolean; fit: 'cover' | 'contain'; large?: boolean }) {
+  const [swap, setSwap] = useState(false)
+  const [focus, setFocus] = useState<string | null>(null)
   const c = a.call
   const others = c.participants.filter((p) => p.id !== meId && (p.state === 'ACCEPTED' || p.state === 'RINGING'))
   const feedOf = (id: string) => a.videos.find((v) => !v.local && matchesIdentity(id, v.id))
@@ -594,16 +607,33 @@ function VideoStage({ a, meId, phone, fit, large }: { a: ActiveCall; meId: strin
     const other = others[0] ?? c.participants.find((p) => p.id !== meId)
     const theirs = other ? feedOf(other.id) : undefined
     const selfMain = !theirs && !!mine && (a.phase === 'calling' || a.phase === 'connecting')
+    const otherLabel = other && other.state === 'ACCEPTED' && (other.connected || a.phase === 'connected') ? 'Camera off' : undefined
+    // 25 Nov 2026: tap the small picture to make it the big one (and back). Only while my camera is on.
+    const swapped = swap && !!mine && !selfMain
+    const remoteView = theirs ? (
+      <VideoView track={theirs.track} fit={swapped ? 'cover' : fit} testId="call-video-remote" />
+    ) : (
+      <NoVideo p={other} big={!swapped} label={swapped ? undefined : otherLabel} />
+    )
     return (
-      <div className="absolute inset-0" data-testid="call-stage">
-        {theirs ? (
-          <VideoView track={theirs.track} fit={fit} testId="call-video-remote" />
-        ) : selfMain && mine ? (
-          <VideoView track={mine.track} fit="cover" mirror={mirror} testId="call-video-self" />
-        ) : (
-          <NoVideo p={other} big label={other && other.state === 'ACCEPTED' && (other.connected || a.phase === 'connected') ? 'Camera off' : undefined} />
+      <div className="absolute inset-0" data-testid="call-stage" data-swapped={swapped ? 'true' : 'false'}>
+        {(swapped || selfMain) && mine ? <VideoView track={mine.track} fit="cover" mirror={mirror} testId="call-video-self" /> : remoteView}
+        {mine && !selfMain && (
+          <FloatingView
+            phone={phone}
+            large={large}
+            onTap={() => setSwap((v) => !v)}
+            label={swapped ? `${other?.name ?? 'Colleague'}: tap to make bigger` : 'Your camera: tap to make bigger'}
+            testId={swapped ? 'call-other-view' : 'call-self-view'}
+          >
+            {swapped ? remoteView : <VideoView track={mine.track} fit="cover" mirror={mirror} />}
+            {!swapped && a.muted && (
+              <span className="absolute right-1 bottom-1 flex size-5 items-center justify-center rounded-full bg-black/60">
+                <MicOff className="size-3" />
+              </span>
+            )}
+          </FloatingView>
         )}
-        {mine && !selfMain && <SelfView feed={mine} mirror={mirror} phone={phone} large={large} muted={a.muted} />}
       </div>
     )
   }
@@ -612,29 +642,57 @@ function VideoStage({ a, meId, phone, fit, large }: { a: ActiveCall; meId: strin
   const tiles = [...others, ...(me ? [me] : [])]
   const n = tiles.length
   const cols = phone ? (n <= 2 ? 1 : 2) : n <= 1 ? 1 : n <= 4 ? 2 : 3
+  const focused = focus ? tiles.find((p) => p.id === focus) : undefined
+  const tile = (p: CallParticipant, small: boolean) => {
+    const self = p.id === meId
+    const feed = self ? mine : feedOf(p.id)
+    const big = !!focused && p.id === focused.id
+    const who = self ? 'You' : p.name
+    return (
+      <button
+        key={p.id}
+        type="button"
+        onClick={() => setFocus(big ? null : p.id)}
+        aria-label={big ? `${who}: tap to show everyone` : `${who}: tap to make bigger`}
+        aria-pressed={big}
+        className={cn(
+          'relative min-h-0 overflow-hidden rounded-2xl bg-[#1c1c1e] text-left ring-2 transition-[box-shadow]',
+          speaking(p.id) ? 'ring-[#34c759]' : 'ring-transparent',
+          small && 'aspect-[3/4] h-full shrink-0',
+          big && 'flex-1',
+        )}
+        data-testid="call-tile"
+        data-focused={big ? 'true' : undefined}
+      >
+        {feed ? <VideoView track={feed.track} fit={big && !self ? fit : 'cover'} mirror={self && mirror} /> : <NoVideo p={p} big={big} label={self || small ? undefined : stateOf(p) ?? 'Camera off'} />}
+        <span className="absolute bottom-1.5 left-1.5 flex max-w-[calc(100%-0.75rem)] items-center gap-1 rounded-full bg-black/55 px-2 py-0.5 text-[12px] backdrop-blur">
+          {self && a.muted && <MicOff className="size-3 shrink-0" />}
+          <span className="truncate">{who}</span>
+        </span>
+      </button>
+    )
+  }
+  const pad = phone && 'pt-[calc(env(safe-area-inset-top)+4.5rem)] pb-[calc(var(--sab)+9rem)]'
+  if (focused)
+    return (
+      <div className={cn('absolute inset-0 flex flex-col gap-1.5 p-1.5', pad)} data-testid="call-stage">
+        {tile(focused, false)}
+        <div className={cn('flex shrink-0 gap-1.5 overflow-x-auto', phone ? 'h-[104px]' : large ? 'h-[150px]' : 'h-[88px]')} data-testid="call-strip">
+          {tiles.filter((p) => p.id !== focused.id).map((p) => tile(p, true))}
+        </div>
+      </div>
+    )
   return (
-    <div className={cn('absolute inset-0 grid gap-1.5 p-1.5', phone && 'pt-[calc(env(safe-area-inset-top)+4.5rem)] pb-[calc(var(--sab)+9rem)]')} style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }} data-testid="call-stage">
-      {tiles.map((p) => {
-        const self = p.id === meId
-        const feed = self ? mine : feedOf(p.id)
-        return (
-          <div key={p.id} className={cn('relative min-h-0 overflow-hidden rounded-2xl bg-[#1c1c1e] ring-2 transition-[box-shadow]', speaking(p.id) ? 'ring-[#34c759]' : 'ring-transparent')} data-testid="call-tile">
-            {feed ? <VideoView track={feed.track} fit="cover" mirror={self && mirror} /> : <NoVideo p={p} label={self ? undefined : stateOf(p) ?? 'Camera off'} />}
-            <span className="absolute bottom-1.5 left-1.5 flex max-w-[calc(100%-0.75rem)] items-center gap-1 rounded-full bg-black/55 px-2 py-0.5 text-[12px] backdrop-blur">
-              {self && a.muted && <MicOff className="size-3 shrink-0" />}
-              <span className="truncate">{self ? 'You' : p.name}</span>
-            </span>
-          </div>
-        )
-      })}
+    <div className={cn('absolute inset-0 grid gap-1.5 p-1.5', pad)} style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }} data-testid="call-stage">
+      {tiles.map((p) => tile(p, false))}
     </div>
   )
 }
 
 type Corner = 'tl' | 'tr' | 'bl' | 'br'
 
-/** My own picture in a corner; drag it to any corner. */
-function SelfView({ feed, mirror, phone, large, muted }: { feed: VideoFeed; mirror: boolean; phone: boolean; large?: boolean; muted: boolean }) {
+/** The small picture in a corner (mine, or the colleague's after a swap): drag it to any corner, tap it to swap. */
+function FloatingView({ phone, large, onTap, label, testId, children }: { phone: boolean; large?: boolean; onTap: () => void; label: string; testId: string; children: ReactNode }) {
   const [corner, setCorner] = useState<Corner>(phone ? 'tr' : 'br')
   const [drag, setDrag] = useState<{ x: number; y: number } | null>(null)
   const from = useRef<{ x: number; y: number } | null>(null)
@@ -646,8 +704,13 @@ function SelfView({ feed, mirror, phone, large, muted }: { feed: VideoFeed; mirr
   const move = (e: ReactPointerEvent) => from.current && setDrag({ x: e.clientX - from.current.x, y: e.clientY - from.current.y })
   const up = (e: ReactPointerEvent) => {
     if (!from.current) return
+    const moved = Math.hypot(e.clientX - from.current.x, e.clientY - from.current.y)
     from.current = null
     setDrag(null)
+    if (moved < 8) {
+      if (e.type === 'pointerup') onTap() // a tap, not a drag
+      return
+    }
     const stage = box.current?.parentElement?.getBoundingClientRect()
     if (!stage) return
     const right = e.clientX > stage.left + stage.width / 2
@@ -674,15 +737,14 @@ function SelfView({ feed, mirror, phone, large, muted }: { feed: VideoFeed; mirr
         place,
       )}
       style={drag ? { transform: `translate(${drag.x}px, ${drag.y}px)` } : undefined}
-      aria-label="Your camera"
-      data-testid="call-self-view"
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), onTap())}
+      aria-label={label}
+      title={label}
+      data-testid={testId}
     >
-      <VideoView track={feed.track} fit="cover" mirror={mirror} />
-      {muted && (
-        <span className="absolute right-1 bottom-1 flex size-5 items-center justify-center rounded-full bg-black/60">
-          <MicOff className="size-3" />
-        </span>
-      )}
+      {children}
     </div>
   )
 }

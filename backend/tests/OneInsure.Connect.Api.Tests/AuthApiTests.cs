@@ -41,7 +41,8 @@ public sealed class AuthApiTests(ApiFixture fx)
         var expires = Regex.Match(sessionLine, "expires=([^;]+)", RegexOptions.IgnoreCase);
         Assert.True(expires.Success, "session cookie must be persistent");
         var until = DateTimeOffset.Parse(expires.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
-        Assert.InRange(until, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddHours(24).AddMinutes(1));
+        // 25 Nov 2026: kept while in use (10-day inactivity rule, server-side); the cookie may live up to SessionMaxDays.
+        Assert.InRange(until, DateTimeOffset.UtcNow.AddDays(9), DateTimeOffset.UtcNow.AddDays(366));
 
         var me = await Json(await c.Http.GetAsync("/api/v1/auth/me"));
         var perms = me.GetProperty("permissions").EnumerateArray().Select(p => p.GetString()).ToList();
