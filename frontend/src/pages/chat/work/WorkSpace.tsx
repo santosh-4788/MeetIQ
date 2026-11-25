@@ -22,7 +22,7 @@ export default function WorkSpace({
   setParams: (p: URLSearchParams) => void
   conversations: Conversation[]
   onOpenChat: (id: string) => void
-  onOpenDirect: (userId: string) => void
+  onOpenDirect: (userId: string, name?: string) => void
   onSection: (s: Section) => void
   onNewChat: () => void
   onNewGroup: () => void

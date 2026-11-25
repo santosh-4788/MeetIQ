@@ -91,6 +91,43 @@ public sealed class ChatTests(ApiFixture fx)
         return await c.Http.SendAsync(req);
     }
 
+    [Fact]
+    public async Task Chats_list_shows_a_one_to_one_chat_only_after_the_first_message_and_never_duplicates_it()
+    {
+        // 25 Nov 2026: picking or searching a colleague does not add them to Chats; the first message does (for both people).
+        await SetChat(true);
+        var eve = await SignedIn("ceve@test.invalid");
+        var fay = await SignedIn("cfay@test.invalid");
+        var fayId = await PersonId(eve, "Fay Listtest");
+
+        var conv = await Direct(eve, fayId);
+        Assert.Null(await ListItem(eve, conv));
+        Assert.Null(await ListItem(fay, conv));
+        Assert.Equal(conv, await Direct(eve, fayId)); // opened again: the same conversation, no duplicate
+        Assert.Equal(conv, await Direct(fay, await PersonId(fay, "Eve Listtest")));
+
+        await Send(eve, conv, "Hello Fay");
+        var mine = await ListItem(eve, conv);
+        var theirs = await ListItem(fay, conv);
+        Assert.NotNull(mine);
+        Assert.NotNull(theirs);
+        Assert.Equal("Hello Fay", theirs!.Value.GetProperty("lastMessage").GetProperty("preview").GetString());
+        Assert.Equal("Fay Listtest", mine!.Value.GetProperty("name").GetString());
+
+        // Still there after signing in again, and the most recent chat comes first.
+        var eveAgain = await SignedIn("ceve@test.invalid");
+        await Send(fay, conv, "Hi Eve");
+        var list = (await Json(await eveAgain.Http.GetAsync("/api/v1/chat/conversations"))).EnumerateArray().ToList();
+        var firstUnpinned = list.First(x => !x.GetProperty("pinned").GetBoolean());
+        Assert.Equal(conv, firstUnpinned.GetProperty("id").GetGuid());
+        Assert.Single(list, x => x.GetProperty("type").GetString() == "DIRECT" && x.GetProperty("other").GetProperty("id").GetGuid() == fayId);
+
+        // Groups are listed as soon as they are created (unchanged).
+        var g = await eve.PostAsync("/api/v1/chat/groups", new { name = "List test group", memberIds = new[] { fayId } });
+        Assert.Equal(HttpStatusCode.OK, g.StatusCode);
+        Assert.NotNull(await ListItem(fay, (await Json(g)).GetProperty("id").GetGuid()));
+    }
+
     static readonly byte[] Png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0];
 
     static byte[] OfficeZip(bool withMacro)

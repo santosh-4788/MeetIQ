@@ -100,10 +100,9 @@ function SearchBox({ value, onChange, placeholder, autoFocus }: { value: string;
   )
 }
 
-export function NewChatDialog({ open, onClose, onStarted }: { open: boolean; onClose: () => void; onStarted: (c: Conversation) => void }) {
+export function NewChatDialog({ open, onClose, onPick }: { open: boolean; onClose: () => void; onPick: (p: ChatPerson) => void }) {
   const [term, setTerm] = useState('')
   const { people, loading } = usePeopleSearch(term, open)
-  const toast = useToast()
   useEffect(() => {
     if (open) setTerm('')
   }, [open])
@@ -116,13 +115,7 @@ export function NewChatDialog({ open, onClose, onStarted }: { open: boolean; onC
             key={p.id}
             p={p}
             onClick={() =>
-              chatApi.direct(p.id).then(
-                (c) => {
-                  onStarted(c)
-                  onClose()
-                },
-                (e) => toast.error(errorMessage(e, 'The chat could not be opened.')),
-              )
+              (onPick(p), onClose())
             }
           />
         ))}
@@ -299,7 +292,7 @@ export function InfoPanel({
   members: ChatMember[]
   onClose: () => void
   onChanged: () => void
-  onOpenDirect: (userId: string) => void
+  onOpenDirect: (userId: string, name?: string) => void
   onJump: (seq: number) => void
   maxMembers: number
 }) {
@@ -421,7 +414,7 @@ export function InfoPanel({
             <ul>
               {sorted.map((m) => (
                 <li key={m.id} className="group/m flex items-center gap-3 rounded-md px-2 py-1.5 hover:bg-surface-muted">
-                  <button type="button" className="relative" onClick={() => !m.me && onOpenDirect(m.id)} aria-label={m.me ? 'You' : `Message ${m.name}`}>
+                  <button type="button" className="relative" onClick={() => !m.me && onOpenDirect(m.id, m.name)} aria-label={m.me ? 'You' : `Message ${m.name}`}>
                     <Avatar name={m.name} userId={m.id} size={34} />
                     <PresenceDot presence={m.presence} className="absolute -right-0.5 -bottom-0.5 size-2.5" />
                   </button>

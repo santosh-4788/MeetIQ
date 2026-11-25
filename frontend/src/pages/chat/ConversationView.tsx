@@ -73,7 +73,7 @@ export function ConversationView({
   conversations: Conversation[]
   limits: Limits
   onBack: () => void
-  onOpenDirect: (userId: string) => void
+  onOpenDirect: (userId: string, name?: string) => void
   onRemoved: () => void
   jumpSeq: number | null
   tasksOn?: boolean

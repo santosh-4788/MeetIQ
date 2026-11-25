@@ -22,6 +22,7 @@ import { FollowUpPanel, QuietHoursSheet } from './advanced/Settings'
 import { ScheduledListSheet } from './advanced/Scheduled'
 import { isQuietNow } from './quiet'
 import { NotifyPrompt } from './NotifyPrompt'
+import { DraftChat, type DraftPerson } from './DraftChat'
 import './chat.css'
 
 const WorkSpace = lazy(() => import('./work/WorkSpace'))
@@ -129,17 +130,36 @@ export default function ChatPage() {
     [setParams, activeId, fromPath, navigate],
   )
 
+  // 25 Nov 2026: picking a colleague opens the existing chat with them, or a draft that is only saved (and listed) once
+  // the first message is sent. Nothing is created just by searching for or picking someone.
+  const [draft, setDraft] = useState<DraftPerson | null>(null)
   const openDirect = useCallback(
-    (userId: string) =>
-      chatApi.direct(userId).then(
-        (c) => {
-          upsert(c)
-          open(c.id)
-        },
-        (e) => toast.error(errorMessage(e, 'The chat could not be opened.')),
-      ),
-    [upsert, open, toast],
+    (userId: string, name?: string) => {
+      const existing = conversations?.find((c) => c.type === 'DIRECT' && c.other?.id === userId)
+      if (existing) {
+        setDraft(null)
+        open(existing.id)
+        return
+      }
+      if (!name) {
+        // Without a name to show (should not happen), fall back to opening the chat on the server.
+        return chatApi.direct(userId).then(
+          (c) => {
+            upsert(c)
+            open(c.id)
+          },
+          (e) => toast.error(errorMessage(e, 'The chat could not be opened.')),
+        )
+      }
+      open(null)
+      setDraft({ id: userId, name })
+    },
+    [conversations, upsert, open, toast],
   )
+  // Opening any real chat closes the draft.
+  useEffect(() => {
+    if (activeId) setDraft(null)
+  }, [activeId])
 
   // Live list updates.
   useEffect(() => {
@@ -260,7 +280,7 @@ export default function ChatPage() {
   }, [conversations, filter, query])
 
   const active = conversations?.find((c) => c.id === activeId) ?? null
-  const fullScreen = useFullScreenChat(!!activeId && section === 'chats')
+  const fullScreen = useFullScreenChat((!!activeId || !!draft) && section === 'chats')
 
 
   // Opened by id but not in my list yet (e.g. just created elsewhere): load it once.
@@ -307,7 +327,7 @@ export default function ChatPage() {
             onNewGroup={() => setNewGroup(true)}
           />
         </Suspense>
-        <NewChatDialog open={newChat} onClose={() => setNewChat(false)} onStarted={(c) => (upsert(c), open(c.id))} />
+        <NewChatDialog open={newChat} onClose={() => setNewChat(false)} onPick={(p) => void openDirect(p.id, p.name)} />
         <NewGroupDialog open={newGroup} onClose={() => setNewGroup(false)} onCreated={(c) => (upsert(c), open(c.id))} maxMembers={limits.maxGroupMembers} />
       </div>
     )
@@ -315,7 +335,7 @@ export default function ChatPage() {
   const page = (
     <div className={cn('oic-chat ios -mx-4 flex overflow-hidden bg-white sm:mx-0 sm:rounded-2xl sm:border sm:border-line sm:shadow-xs', fullScreen && 'oic-chat-full')} data-testid="chat-page">
       {/* Conversation list */}
-      <aside className={cn('flex h-full w-full flex-col bg-white md:w-[340px] md:shrink-0 md:shadow-[inset_-0.5px_0_0_var(--ios-sep)] lg:w-[360px]', active && 'max-md:hidden')} aria-label="Chats">
+      <aside className={cn('flex h-full w-full flex-col bg-white md:w-[340px] md:shrink-0 md:shadow-[inset_-0.5px_0_0_var(--ios-sep)] lg:w-[360px]', (active || draft) && 'max-md:hidden')} aria-label="Chats">
         <div className="shrink-0 px-4 pt-2.5">
           <div className="flex h-9 items-center justify-between">
             <MeMenu />
@@ -389,7 +409,7 @@ export default function ChatPage() {
             <p className="mb-1 flex items-center gap-1 text-[12px] font-semibold tracking-wide text-[var(--ios-label2)] uppercase"><Star className="size-3 fill-current text-[var(--ios-orange)]" /> Favourites</p>
             <div className="scrollbar-none -mx-4 flex gap-3.5 overflow-x-auto px-4 py-1">
               {favourites.map((p) => (
-                <button key={p.id} type="button" onClick={() => void openDirect(p.id)} className="flex w-[58px] shrink-0 flex-col items-center gap-1" title={p.name} data-testid="chat-favourite-item">
+                <button key={p.id} type="button" onClick={() => void openDirect(p.id, p.name)} className="flex w-[58px] shrink-0 flex-col items-center gap-1" title={p.name} data-testid="chat-favourite-item">
                   <span className="relative">
                     <Avatar name={p.name} userId={p.id} size={52} />
                     <PresenceDot presence={p.presence} className="absolute right-0 bottom-0.5 size-3.5 ring-[2.5px] ring-white" />
@@ -448,7 +468,7 @@ export default function ChatPage() {
               noChats={visible.length === 0}
               onPerson={(p) => {
                 setQuery('')
-                void openDirect(p.id)
+                void openDirect(p.id, p.name)
               }}
               onMessage={(m) => {
                 setQuery('')
@@ -465,8 +485,18 @@ export default function ChatPage() {
       </aside>
 
       {/* Conversation */}
-      <main className={cn('h-full min-w-0 flex-1', !active && 'max-md:hidden', active && 'ios-push')} key={active?.id ?? 'none'}>
-        {active ? (
+      <main className={cn('h-full min-w-0 flex-1', !active && !draft && 'max-md:hidden', (active || draft) && 'ios-push')} key={active?.id ?? (draft ? `draft-${draft.id}` : 'none')}>
+        {!active && draft ? (
+          <DraftChat
+            person={draft}
+            onBack={() => setDraft(null)}
+            onStarted={(c) => {
+              upsert(c)
+              setDraft(null)
+              open(c.id)
+            }}
+          />
+        ) : active ? (
           <ConversationView
             key={active.id}
             conversation={active}
@@ -488,7 +518,7 @@ export default function ChatPage() {
                 : undefined
             }
             onBack={() => open(null)}
-            onOpenDirect={(userId) => void openDirect(userId)}
+            onOpenDirect={(userId, name) => void openDirect(userId, name)}
             onRemoved={() => {
               setConversations((list) => list?.filter((c) => c.id !== active.id) ?? list)
               open(null)
@@ -509,7 +539,7 @@ export default function ChatPage() {
         )}
       </main>
 
-      <NewChatDialog open={newChat} onClose={() => setNewChat(false)} onStarted={(c) => (upsert(c), open(c.id))} />
+      <NewChatDialog open={newChat} onClose={() => setNewChat(false)} onPick={(p) => void openDirect(p.id, p.name)} />
       <NewGroupDialog open={newGroup} onClose={() => setNewGroup(false)} onCreated={(c) => (upsert(c), open(c.id))} maxMembers={limits.maxGroupMembers} />
       {filterSheet && <SearchFiltersSheet value={searchFilter} conversations={conversations ?? []} onApply={setSearchFilter} onClose={() => setFilterSheet(false)} />}
       {followUps && <FollowUpPanel onClose={() => setFollowUps(false)} />}

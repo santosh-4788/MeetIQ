@@ -1,5 +1,18 @@
 # Changelog
 
+## 25 Nov 2026, 15:42 IST — DEPLOYED: Chats list shows only chats with messages
+
+- Searching for or picking a colleague (list search, favourites, New chat, group member list) no longer creates a conversation. It opens a draft (`pages/chat/DraftChat.tsx`), and nothing is saved or listed.
+- The first message, or a call, creates the chat (`POST /chat/direct`, one per pair thanks to `DirectKey`, so never duplicated) and opens it as usual.
+- The server lists a one-to-one chat only once it has a message, for both people. The old exception that showed empty chats to the person who opened them is removed. Earlier empty chats are therefore hidden (nothing deleted).
+- Groups are unchanged. Sorting by latest message is unchanged (pinned first).
+- **Tests:**
+  - backend 164/164 (new list test, two extra test colleagues);
+  - new `room/chat-list-new.mjs` 8/8 (computer via search, iPhone size via New chat);
+  - `chat` 10/10, `chat-premium` 15/15, `advanced` 8/8, `browsers` 104/104, `chat-video` 13/13.
+- **Deploy:** API swap (4 s down) + `npm run build`; no database change. Backup `deploy_backup-20261125-154156`.
+- **Rollback:** copy `api` (excluding appsettings) and `frontend-dist` back from the backup, then restart MeetIQApi.
+
 ## 25 Nov 2026, 14:36–14:40 IST — DEPLOYED: 10-day inactivity sign-out (no more 23:30), video call UX, chat header and list fixes
 
 - **Sessions:**

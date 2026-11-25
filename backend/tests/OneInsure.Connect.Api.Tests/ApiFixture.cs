@@ -156,12 +156,13 @@ public sealed class ApiFixture : IAsyncLifetime
             INSERT org.Employees (EmployeeCode, FirstName, DisplayName, OfficialEmail, DepartmentId, DesignationId)
             SELECT v.Code, v.Name, v.Name, v.Email, (SELECT DepartmentId FROM org.Departments WHERE Code = 'TST'), (SELECT DesignationId FROM org.Designations WHERE Code = 'TEX')
             FROM (VALUES ('C-ANA', N'Ana Chat', N'cana@test.invalid'), ('C-BEN', N'Ben Chat', N'cben@test.invalid'),
-                         ('C-CAT', N'Cat Chat', N'ccat@test.invalid'), ('C-DAN', N'Dan Chat', N'cdan@test.invalid')) v (Code, Name, Email);
+                         ('C-CAT', N'Cat Chat', N'ccat@test.invalid'), ('C-DAN', N'Dan Chat', N'cdan@test.invalid'),
+                         ('C-EVE', N'Eve Listtest', N'ceve@test.invalid'), ('C-FAY', N'Fay Listtest', N'cfay@test.invalid')) v (Code, Name, Email);
             INSERT auth.Users (Email, PasswordHash, EmployeeId)
             SELECT e.OfficialEmail, @hash, e.EmployeeId FROM org.Employees e WHERE e.EmployeeCode LIKE 'C-%';
             INSERT auth.UserRoles (UserId, RoleId)
             SELECT u.UserId, r.RoleId FROM auth.Users u JOIN auth.Roles r ON r.Code = 'Employee'
-            WHERE u.Email IN (N'cana@test.invalid', N'cben@test.invalid', N'ccat@test.invalid', N'cdan@test.invalid');
+            WHERE u.Email IN (N'cana@test.invalid', N'cben@test.invalid', N'ccat@test.invalid', N'cdan@test.invalid', N'ceve@test.invalid', N'cfay@test.invalid');
             """, new { hash });
 
         // Stand-in for OneInsure's mail procedure: identical parameter list to Util_SendEmail2; records instead of sending.

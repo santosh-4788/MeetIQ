@@ -255,7 +255,8 @@ public static class ChatEndpoints
         var rows = (await c.QueryAsync<ConversationRow>($"""
             {ConversationSelect}
               AND (@cid IS NULL OR c.ConversationId = @cid)
-              AND (@cid IS NOT NULL OR c.[Type] = 'GROUP' OR c.LastMessageId IS NOT NULL OR c.CreatedByUserId = @me)
+              -- 25 Nov 2026: a one-to-one chat is listed only once a message exists (for both people, also the one who opened it).
+              AND (@cid IS NOT NULL OR c.[Type] = 'GROUP' OR c.LastMessageId IS NOT NULL)
             ORDER BY p.IsPinned DESC, COALESCE(c.LastMessageUtc, c.CreatedUtc) DESC
             OFFSET 0 ROWS FETCH NEXT 500 ROWS ONLY
             """, new { me, cid = conversationId })).ToList();
