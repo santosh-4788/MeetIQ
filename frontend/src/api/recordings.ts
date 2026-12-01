@@ -194,14 +194,30 @@ export type SignedLink = { url: string; expiresUtc: string }
 
 const one = (id: string) => `/recordings/${encodeURIComponent(id)}`
 
+/**
+ * 30 Nov 2026: the API builds the signed link from PublicEndpoints:WebBaseUrl (https://www.oneinsure.com/meet), but people also use
+ * https://oneinsure.com/meet. The API answers with Cross-Origin-Resource-Policy: same-origin, so a link on the other host is a
+ * cross-origin load: Chrome blocks the video (it starts, aborts, "error") and the download fetch fails. Always load it from the
+ * address the user is on - same path and token, this page's origin. Links that are not on this app's path are left alone.
+ */
+export function sameOriginLink(link: SignedLink): SignedLink {
+  try {
+    const u = new URL(link.url, window.location.href)
+    if (u.origin === window.location.origin || !u.pathname.startsWith(import.meta.env.BASE_URL)) return link
+    return { ...link, url: `${window.location.origin}${u.pathname}${u.search}` }
+  } catch {
+    return link
+  }
+}
+
 export const recordingsApi = {
   list: (f: RecordingFilters) => http<Paged<RecordingItem>>(`/recordings${query(f)}`),
   byEmployee: (f: RecordingFilters) => http<EmployeeRecordingSummary[]>(`/recordings/by-employee${query(f)}`),
   forMeeting: (meetingId: string) => http<{ items: RecordingItem[]; hiddenCount: number }>(`/meetings/${encodeURIComponent(meetingId)}/recordings`),
   get: (id: string) => http<RecordingDetail>(one(id)),
   accessLog: (id: string) => http<AccessEntry[]>(`${one(id)}/access-log`),
-  play: (id: string) => http<SignedLink>(`${one(id)}/play`, { method: 'POST' }),
-  download: (id: string) => http<SignedLink>(`${one(id)}/download`, { method: 'POST' }),
+  play: (id: string) => http<SignedLink>(`${one(id)}/play`, { method: 'POST' }).then(sameOriginLink),
+  download: (id: string) => http<SignedLink>(`${one(id)}/download`, { method: 'POST' }).then(sameOriginLink),
   setLegalHold: (id: string, hold: boolean, reason: string) => http<void>(`${one(id)}/legal-hold`, { method: 'PUT', body: { hold, reason } }),
   retry: (id: string) => http<void>(`${one(id)}/retry`, { method: 'POST' }),
   requestDeletion: (id: string, reason: string) => http<{ status: 'EXECUTED' | 'PENDING' | 'CANCELLED'; requiredApprovals: number }>(`${one(id)}/delete`, { method: 'POST', body: { reason } }),

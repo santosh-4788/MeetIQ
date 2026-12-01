@@ -100,6 +100,8 @@ export type MeetingSummary = {
   /** Phase 4: I am a participant and the video room is open now. */
   joinable?: boolean
   joinOpensUtc?: string
+  /** The user takes part (false: a meeting an admin only sees). Absent from older API versions / the demo adapter. */
+  mine?: boolean
 }
 
 export type ActivityItem = {

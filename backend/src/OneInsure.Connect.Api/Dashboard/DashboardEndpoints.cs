@@ -90,7 +90,9 @@ public static class DashboardEndpoints
                     totalRecordings = kpis.TotalRecordings, pendingRecordings = kpis.PendingRecordings,
                 },
                 todaySchedule = meetings.Where(m => m.startUtc >= todayStart && m.startUtc < todayEnd).OrderBy(m => m.startUtc).ToList(),
-                nextMeeting = active.FirstOrDefault(),
+                // 30 Nov 2026: the user's own next meeting first. Someone who sees every meeting (admin) got a colleague's meeting
+                // here, with no Join and "Join opens at <past time>". Another meeting only when the user has none of their own.
+                nextMeeting = active.FirstOrDefault(m => m.mine) ?? active.FirstOrDefault(),
                 // "Upcoming meetings · Next 7 days" (the KPI uses the same window).
                 upcoming = active.Where(m => m.startUtc >= nowUtc && m.startUtc < nowUtc.AddDays(7)).Take(8).ToList(),
                 recentActivity = activity,
@@ -160,9 +162,10 @@ public static class DashboardEndpoints
         """;
 
     sealed record MeetingSummary(string id, string title, string category, DateTime startUtc, DateTime endUtc, string organiser,
-        string[] participants, string status, bool recording, string? customerName, bool joinable, DateTime joinOpensUtc);
+        string[] participants, string status, bool recording, string? customerName, bool joinable, DateTime joinOpensUtc, bool mine);
 
-    /// <summary>joinable: the user is a participant and the video room is open now (Phase 4). The UI offers "Join" only then.</summary>
+    /// <summary>joinable: the user is a participant and the video room is open now (Phase 4). The UI offers "Join" only then.
+    /// mine: the user takes part (host, organiser or participant) - false for meetings an admin only sees.</summary>
     static MeetingSummary ToSummary(MeetingRow m, DateTime now, MeetingOptions mo, bool liveKit) => new(
         m.Id.ToString(), m.Title,
         m.Category switch
@@ -179,7 +182,8 @@ public static class DashboardEndpoints
         m.Status switch { "EXPIRED" => "CANCELLED", "INCOMPLETE" => "COMPLETED", var s => s },
         m.Recording, m.CustomerName,
         m.Mine && liveKit && JoinWindow.Evaluate(m.Status, m.StartUtc, m.EndUtc, now, mo).Joinable,
-        JoinWindow.Evaluate(m.Status, m.StartUtc, m.EndUtc, now, mo).OpensUtc);
+        JoinWindow.Evaluate(m.Status, m.StartUtc, m.EndUtc, now, mo).OpensUtc,
+        m.Mine);
 
     static DateTime AsUtc(DateTime d) => DateTime.SpecifyKind(d, DateTimeKind.Utc);
 

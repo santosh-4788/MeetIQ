@@ -276,6 +276,10 @@ function NextMeetingCard({ meeting, fmt }: { meeting: MeetingSummary | null; fmt
     )
   const start = new Date(meeting.startUtc).getTime()
   const mins = Math.max(0, Math.round((start - now) / 60_000))
+  // 30 Nov 2026: once the start time has passed, say so ("Started 12 min ago") instead of a stuck "Starts in 0 min".
+  const started = start <= now
+  const minsAgo = Math.max(0, Math.floor((now - start) / 60_000))
+  const opensLater = meeting.joinOpensUtc ? new Date(meeting.joinOpensUtc).getTime() > now : !started
   // The API decides (participant + room open); the demo adapter has no flag and keeps the old 10-minute rule.
   const canJoin = meeting.joinable ?? (start - now <= JOIN_WINDOW_MS && new Date(meeting.endUtc).getTime() > now)
   const cat = categoryMeta[meeting.category]
@@ -297,16 +301,27 @@ function NextMeetingCard({ meeting, fmt }: { meeting: MeetingSummary | null; fmt
       </p>
       <p className="relative mt-1 text-[13px] text-white/75">Organiser: {meeting.organiser}</p>
       <div className="relative mt-auto flex items-end justify-between gap-3 pt-5">
-        <div>
-          <p className="text-[12px] text-white/60">Starts in</p>
+        <div data-testid="next-meeting-when">
+          <p className="text-[12px] text-white/60">{started ? (meeting.status === 'LIVE' ? 'In progress · started' : 'Started') : 'Starts in'}</p>
           <p className="text-[26px] leading-8 font-bold tabular-nums">
-            {mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins} min`}
+            {started
+              ? minsAgo < 1 ? 'just now' : `${minsAgo >= 60 ? `${Math.floor(minsAgo / 60)}h ${minsAgo % 60}m` : `${minsAgo} min`} ago`
+              : mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins} min`}
           </p>
         </div>
         {canJoin ? (
           <ButtonLink to={`/meetings/${meeting.id}/room`} className="!bg-white !text-navy-900 hover:!bg-cyan-50" rightIcon={<ArrowRight className="size-4" />}>
             Join now
           </ButtonLink>
+        ) : meeting.mine === false || !opensLater ? (
+          // Not a participant (a meeting an admin only sees), or the join time has passed but joining is not possible here:
+          // never a "Join opens at <past time>".
+          <span className="flex flex-col items-end gap-1.5 text-right" data-testid="next-meeting-details">
+            {meeting.mine === false && <span className="text-[12px] text-white/60">You are not a participant</span>}
+            <ButtonLink to={`/meetings/${meeting.id}`} size="sm" className="!bg-white/15 !text-white ring-1 ring-white/25 hover:!bg-white/25" rightIcon={<ArrowRight className="size-4" />}>
+              View details
+            </ButtonLink>
+          </span>
         ) : (
           <span className="text-right text-[12px] text-white/60">
             Join opens
