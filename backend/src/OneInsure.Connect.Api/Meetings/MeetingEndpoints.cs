@@ -36,7 +36,7 @@ public static class MeetingEndpoints
 
     internal static readonly string[] Categories = ["INTERNAL_1_1", "GROUP", "TEAM", "DEPARTMENT", "MANAGEMENT", "TRAINING", "REVIEW", "CUSTOMER_PLVC", "CUSTOMER_GENERAL"];
     static readonly string[] RecordingPolicies = ["NONE", "OPTIONAL", "REQUIRED"];
-    const int MaxEmployees = 100, MaxGuests = 20;
+    const int MaxEmployees = 500, MaxGuests = 100; // raised from 100 / 20 on 1 Dec 2026 (large meetings)
 
     internal static bool IsCustomerCategory(string? c) => c is "CUSTOMER_PLVC" or "CUSTOMER_GENERAL";
 

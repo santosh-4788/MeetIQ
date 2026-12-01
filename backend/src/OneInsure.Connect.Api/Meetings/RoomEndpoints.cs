@@ -207,6 +207,19 @@ public static class RoomEndpoints
                      OR EXISTS (SELECT 1 FROM mtg.WaitingRoomEntries WHERE ParticipantId = @p AND [Status] = 'ADMITTED') THEN 1 ELSE 0 END
             """, new { p = participantId }) == 1;
 
+    /// <summary>Rejoin approval: has this participant been in the LiveKit room (attendance from the webhook), at or after
+    /// <paramref name="sinceUtc"/> when given (an admission that was then used).</summary>
+    internal static async Task<bool> AttendedSinceAsync(IDbConnection c, long participantId, DateTime? sinceUtc) =>
+        await c.ExecuteScalarAsync<int>("""
+            SELECT CASE WHEN EXISTS (SELECT 1 FROM mtg.MeetingAttendance WHERE ParticipantId = @p AND (@since IS NULL OR JoinedUtc >= DATEADD(SECOND, -2, @since))) THEN 1 ELSE 0 END
+            """, new { p = participantId, since = sinceUtc }) == 1;
+
+    /// <summary>SQL: a participant who must be let in by a host has an admission they have not used yet (no attendance since).</summary>
+    internal const string HasUnusedAdmissionSql = """
+        EXISTS (SELECT 1 FROM mtg.WaitingRoomEntries w WHERE w.ParticipantId = p.ParticipantId AND w.[Status] = 'ADMITTED'
+                AND NOT EXISTS (SELECT 1 FROM mtg.MeetingAttendance a WHERE a.ParticipantId = w.ParticipantId AND a.JoinedUtc >= DATEADD(SECOND, -2, w.DecidedUtc)))
+        """;
+
     static IResult Locked() => Problems.Create(403, "FORBIDDEN", "The host has locked this meeting. Nobody new can join right now.",
         new Dictionary<string, object?> { ["reason"] = "LOCKED" });
 
@@ -262,10 +275,11 @@ public static class RoomEndpoints
         var w = JoinWindow.Evaluate(m.Status, m.StartUtc, m.EndUtc, now, s.Meetings);
         if (!w.Joinable) return NotJoinable(w);
         if (m.IsLocked && !IsHostRole(p.Role) && !await HasAttendedAsync(c, p.ParticipantId)) return Locked();
-        // Colleagues who came in through the shared link (not invited) are let in by a host first, like guests.
-        if (await c.ExecuteScalarAsync<int>("""
-                SELECT COUNT(*) FROM mtg.MeetingParticipants p WHERE p.ParticipantId = @id AND p.AdmissionRequired = 1
-                AND NOT EXISTS (SELECT 1 FROM mtg.WaitingRoomEntries w WHERE w.ParticipantId = p.ParticipantId AND w.[Status] = 'ADMITTED')
+        // Colleagues who came in through the shared link (not invited) are let in by a host first, like guests - and again each
+        // time they come back after being in the room (rejoin approval, 1 Dec 2026). Hosts/co-hosts are never held back.
+        if (await c.ExecuteScalarAsync<int>($"""
+                SELECT COUNT(*) FROM mtg.MeetingParticipants p WHERE p.ParticipantId = @id AND p.AdmissionRequired = 1 AND p.[Role] NOT IN ('HOST', 'COHOST')
+                AND NOT {HasUnusedAdmissionSql}
                 """, new { id = p.ParticipantId }) > 0)
             return Problems.Create(403, "FORBIDDEN", "A host has to let you in first. Open the meeting link again and ask to join.",
                 new Dictionary<string, object?> { ["reason"] = "ADMISSION_REQUIRED" });
@@ -305,7 +319,7 @@ public static class RoomEndpoints
 
     // ---- Waiting room (host side) --------------------------------------------------------------------------------
 
-    sealed record WaitingRow(long EntryId, DateTime EnteredUtc, string Identity, string Type, string Name, string JoinSource);
+    sealed record WaitingRow(long EntryId, DateTime EnteredUtc, string Identity, string Type, string Name, string JoinSource, bool Rejoin);
 
     static async Task<IResult> WaitingList(Guid id, RoomServices s, HttpContext ctx, CancellationToken ct)
     {
@@ -314,7 +328,8 @@ public static class RoomEndpoints
         if (caller is null) return error!;
         var rows = await c.QueryAsync<WaitingRow>("""
             SELECT w.EntryId, w.EnteredUtc, p.LiveKitIdentity AS [Identity], p.ParticipantType AS Type, COALESCE(e.DisplayName, cu.FullName, p.GuestName) AS Name,
-                   p.JoinSource
+                   p.JoinSource,
+                   CAST(CASE WHEN EXISTS (SELECT 1 FROM mtg.MeetingAttendance a WHERE a.ParticipantId = p.ParticipantId) THEN 1 ELSE 0 END AS BIT) AS Rejoin
             FROM mtg.WaitingRoomEntries w JOIN mtg.MeetingParticipants p ON p.ParticipantId = w.ParticipantId
             LEFT JOIN crm.Customers cu ON cu.CustomerId = p.CustomerId LEFT JOIN org.Employees e ON e.EmployeeId = p.EmployeeId
             WHERE w.MeetingId = @m AND w.[Status] = 'WAITING'
@@ -323,7 +338,7 @@ public static class RoomEndpoints
         return Results.Ok(new
         {
             waitingRoomEnabled = caller.Meeting.WaitingRoomEnabled,
-            items = rows.Select(r => new { id = s.Ids.Protect(r.EntryId), participantId = r.Identity, type = r.Type, name = r.Name, enteredUtc = r.EnteredUtc, viaLink = r.JoinSource == "LINK" }),
+            items = rows.Select(r => new { id = s.Ids.Protect(r.EntryId), participantId = r.Identity, type = r.Type, name = r.Name, enteredUtc = r.EnteredUtc, viaLink = r.JoinSource == "LINK", rejoin = r.Rejoin }),
         });
     }
 
@@ -678,23 +693,30 @@ public static class RoomEndpoints
         }
         await c.ExecuteAsync("UPDATE mtg.MeetingInvitations SET UseCount = UseCount + 1, LastUsedUtc = @now WHERE InvitationId = @invitationId", new { now, invitationId });
 
-        if (!admission)
+        var last = await c.QuerySingleOrDefaultAsync<(long EntryId, string Status, DateTime? DecidedUtc)?>("""
+            SELECT TOP (1) EntryId, [Status], DecidedUtc FROM mtg.WaitingRoomEntries WHERE ParticipantId = @p ORDER BY EntryId DESC
+            """, new { p = p.ParticipantId });
+
+        // Rejoin approval (1 Dec 2026, business requirement): a customer, guest or link joiner who has already been in this
+        // meeting and comes back through their link (after Leave, a closed tab, a page refresh or opening the link again)
+        // waits for a host again - also in meetings without a waiting room. Short network drops are not affected: the
+        // LiveKit client reconnects on its own without calling this endpoint. Hosts and co-hosts always rejoin directly.
+        // First-time arrivals are unchanged (waiting room only when the meeting has one or they came through the shared link).
+        var host = IsHostRole(p.Role);
+        var rejoining = !host && await AttendedSinceAsync(c, p.ParticipantId, null);
+
+        if (!admission && !rejoining)
         {
             if (await EnsureRoomAsync(s, m, ct) is { } unavailable) return unavailable;
             return Results.Ok(new { status = "ADMITTED", connection = Connection(s, m, p, name), meeting = MeetingDto(s, m) });
         }
 
-        var last = await c.QuerySingleOrDefaultAsync<(long EntryId, string Status, DateTime? DecidedUtc)?>("""
-            SELECT TOP (1) EntryId, [Status], DecidedUtc FROM mtg.WaitingRoomEntries WHERE ParticipantId = @p ORDER BY EntryId DESC
-            """, new { p = p.ParticipantId });
         if (last is { Status: "REJECTED" } rejected && rejected.DecidedUtc > now.AddMinutes(-2))
             return Problems.Create(403, "FORBIDDEN", "The host has not let you in. You can ask again in a couple of minutes, or contact the organiser.");
 
-        // Reconnecting (network blip, closed tab, phone locked) with the same still-valid link: someone a host already
-        // admitted once goes straight back in - never queued again or re-asking the host, the same way an employee's
-        // own rejoin already worked (see HasAttendedAsync for that path). Only a first-time or newly-waiting arrival
-        // (or one who was previously rejected/left) goes through the waiting room below.
-        if (last is { Status: "ADMITTED" })
+        // An admission not yet used (admitted, but the connection failed before they got into the room) still lets them in;
+        // once they have been in the room after it, it is used up. Hosts and co-hosts keep theirs.
+        if (last is { Status: "ADMITTED" } admitted && (host || !await AttendedSinceAsync(c, p.ParticipantId, admitted.DecidedUtc)))
         {
             if (await EnsureRoomAsync(s, m, ct) is { } reEnterUnavailable) return reEnterUnavailable;
             return Results.Ok(new { status = "ADMITTED", connection = Connection(s, m, p, name), meeting = MeetingDto(s, m) });
@@ -704,11 +726,13 @@ public static class RoomEndpoints
         if (last is { Status: "WAITING" } waiting) entryId = waiting.EntryId;
         else
         {
+            // The earlier admission is used up: chat and screen sharing wait for the new decision too.
+            await c.ExecuteAsync("UPDATE mtg.WaitingRoomEntries SET [Status] = 'LEFT' WHERE ParticipantId = @p AND [Status] = 'ADMITTED'", new { p = p.ParticipantId });
             entryId = await c.QuerySingleAsync<long>("""
                 INSERT mtg.WaitingRoomEntries (MeetingId, ParticipantId, EnteredUtc, [Status]) OUTPUT inserted.EntryId VALUES (@m, @p, @now, 'WAITING')
                 """, new { m = m.MeetingId, p = p.ParticipantId, now });
             // The hosts get an ADMIT_REQUEST notification (bell) and, if they are already in the room, a live data message.
-            var title = $"{name} is waiting to join: {m.Title}";
+            var title = rejoining ? $"{name} is asking to rejoin: {m.Title}" : $"{name} is waiting to join: {m.Title}";
             await c.ExecuteAsync("""
                 INSERT mtg.MeetingNotifications (RecipientUserId, MeetingId, [Type], Title, Body, LinkPath)
                 SELECT DISTINCT u.UserId, @m, 'ADMIT_REQUEST', @title, @body, @link
@@ -717,10 +741,12 @@ public static class RoomEndpoints
                 """, new
             {
                 m = m.MeetingId, title = title.Length > 200 ? title[..199] + "…" : title,
-                body = $"{p.Type switch { "CUSTOMER" => "Your customer", "EMPLOYEE" => "A colleague", _ => "A guest" }} is in the waiting room. Open the meeting room to admit them.",
+                body = $"{p.Type switch { "CUSTOMER" => "Your customer", "EMPLOYEE" => "A colleague", _ => "A guest" }} " +
+                       (rejoining ? "left the meeting and is asking to rejoin. Open the meeting room to admit them." : "is in the waiting room. Open the meeting room to admit them."),
                 link = $"/meetings/{m.PublicId}/room",
             });
-            await Audit.WriteAsync(c, "CUSTOMER", null, "WAITING_ROOM_ENTERED", "Meeting", m.PublicId.ToString(), $"{p.Type.ToLowerInvariant()} entered the waiting room",
+            await Audit.WriteAsync(c, "CUSTOMER", null, "WAITING_ROOM_ENTERED", "Meeting", m.PublicId.ToString(),
+                rejoining ? $"{p.Type.ToLowerInvariant()} asked to rejoin (waiting room)" : $"{p.Type.ToLowerInvariant()} entered the waiting room",
                 ClientInfo.From(ctx).Ip, newValues: new { participantId = p.Identity });
             await SignalWaitingChangedAsync(s, c, m, ct);
         }
@@ -770,8 +796,11 @@ public static class RoomEndpoints
         var g = await GuestAsync(c, token, s.Clock.UtcNow, countUse: false);
         if (g is null) return null;
         var (m, p, _, admission) = g.Value;
-        if (admission && await c.ExecuteScalarAsync<int>(
-                "SELECT COUNT(*) FROM mtg.WaitingRoomEntries WHERE ParticipantId = @p AND [Status] = 'ADMITTED'", new { p = p.ParticipantId }) == 0)
+        // Also without a waiting room once they have asked to rejoin (they have entries): only an admission counts then.
+        if (await c.ExecuteScalarAsync<int>("""
+                SELECT CASE WHEN (@admission = 1 OR EXISTS (SELECT 1 FROM mtg.WaitingRoomEntries WHERE ParticipantId = @p))
+                             AND NOT EXISTS (SELECT 1 FROM mtg.WaitingRoomEntries WHERE ParticipantId = @p AND [Status] = 'ADMITTED') THEN 1 ELSE 0 END
+                """, new { p = p.ParticipantId, admission }) == 1)
             return null;
         return (m, p);
     }

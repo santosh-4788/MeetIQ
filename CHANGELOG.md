@@ -1,5 +1,95 @@
 # Changelog
 
+## 1 Dec 2026, 22:27 IST — DEPLOYED: rejoin needs host approval; larger meetings
+
+- **Rejoin approval:**
+  - Cause: `GuestEnter` in `RoomEndpoints.cs` let anyone admitted once straight back in, and a page refresh rejoined automatically (19 Nov).
+  - Now a customer, guest or shared-link joiner who has been in the room (MeetingAttendance) and comes back (Leave, refresh, closed tab, link opened again) gets a new waiting-room entry. This applies to PLVC and normal meetings, with or without a waiting room.
+  - Hosts get "<name> is asking to rejoin" (toast, bell, label in the waiting list). Deny keeps the person out. The old admission is marked LEFT, so chat stays closed while they wait.
+  - Unchanged:
+    - first joins;
+    - hosts and co-hosts;
+    - invited employees;
+    - network drops (LiveKit reconnects without `/enter`);
+    - an admission not yet used (connection failed before they got in).
+  - Link-joined colleagues follow the same rule on the meeting page (`HasUnusedAdmissionSql`).
+- **Capacity:**
+  - People joining via the shared link: 50 → 500 (`MaxLinkJoiners`, 0 = no limit).
+  - Invited colleagues and guests: 100/20 → 500/100.
+  - Per-IP join requests 30 → 600/min and waiting-room requests 180 → 6000/min (offices share one address). Production `deploy\api\appsettings.json` was edited by hand.
+  - Attendees joining when 50+ people are already in the room start with camera and mic off; hosts are unaffected.
+  - Not load-tested at 300–500 yet; the limit is internet bandwidth.
+- **Tests:**
+  - backend 183/183, including the new `Rejoining_after_being_in_the_room_needs_the_host_again_with_or_without_a_waiting_room`;
+  - new `room/rejoin-approval.mjs` 4/4;
+  - `refresh-rejoin.mjs` RR-01/02/06 are superseded.
+- **Deploy:** API swap + `npm run build`; no database change. Backup `deploy\_backup-20261201-222428`.
+- **Rollback:**
+  1. Copy `api` (excluding appsettings) and `frontend-dist` back from the backup.
+  2. Set `JoinPermitPerMinute` 30 and `WaitingRoomPermitPerMinute` 180 in `deploy\api\appsettings.json`.
+  3. Restart MeetIQApi.
+
+## 30 Nov 2026, 13:24 IST — DEPLOYED: dashboard "Next meeting" and collapsed-sidebar labels
+
+- **Next meeting:**
+  - The dashboard picks the user's own next meeting first (`nextMeeting` in `DashboardEndpoints.cs`; new `mine` flag on meeting summaries). Someone who can see every meeting used to get a colleague's meeting here, with no Join and "Join opens at <past time>".
+  - Once the start time has passed the card says "Started 6 min ago" (or "In progress · started"), not "Starts in 0 min".
+  - For a meeting the user is not in, the card says "You are not a participant" and offers **View details**. It never shows a join time that has passed.
+- **Collapsed sidebar:**
+  - The hover labels (Logout, Expand sidebar, menu items) are drawn on `<body>` above the page, so they are no longer cut to "Lo…"/"Ex…".
+  - Only one shows at a time, and none stays behind after a click (keyboard focus still shows it).
+- **Tests:** new `room/dashboard-next-meeting.mjs` 3/3; backend dashboard tests 2/2.
+- **Deploy:** API swap (5.1 s down) + `npm run build`; no database change. Backup `deploy\_backup-20261130-132307`.
+- **Rollback:** copy `api` (excluding appsettings) and `frontend-dist` back from the backup, then restart MeetIQApi.
+
+## 30 Nov 2026, 13:03 IST — DEPLOYED: recordings play again for people using oneinsure.com/meet (without www)
+
+- **Cause:**
+  - The API builds play/download links from `PublicEndpoints:WebBaseUrl` (`https://www.oneinsure.com/meet`) and answers every request with `Cross-Origin-Resource-Policy: same-origin`.
+  - On `https://oneinsure.com/meet` the video was therefore a cross-origin load. Chrome started it, aborted it and reported an error (IIS: 206/502.3 code 64 after ~1 MB), and the player retried three times, then showed "Playback stopped". Each try logged a PLAY in `rec.RecordingAccessLog`.
+  - When the user was not also signed in on www, the result was a 401 instead.
+  - Download failed the same way.
+- **Fix (website only):** `recordingsApi.play/download` now use the link's path and token on the page's own origin (`sameOriginLink` in `frontend/src/api/recordings.ts`). The API, its links, tokens, security headers and the integration API (`/api/ext`) are unchanged.
+- **Not affected:** the integration API. Its recording links are fetched server to server, where the header does not apply (15/15 downloads succeeded).
+- **Tests:** new `room/recording-play-origin.mjs` 4/4:
+  - the old link is blocked from the other host (bug reproduced);
+  - with the fix it plays from the other host, signed in on one or both hosts;
+  - the link's own host is unchanged.
+- **Deploy:** `npm run build` only (no API restart, no database change). Backup `deploy\_backup-20261130-130255`.
+- **Rollback:** copy `frontend-dist` back from the backup.
+- **Noticed, not changed:** recording 1 (Nov 2026, `2026/11/7b03c6b1701b91c73bd9ea258a8a37a2.mp4`) has no file on disk.
+
+## 29 Nov 2026 — REVERTED: Make host (several hosts) and the presenter's "You are presenting" card
+
+- Both changes below were withdrawn at the user's request on the same day.
+- **Production:** `api` (excluding appsettings) and `frontend\dist` restored from `deploy\_backup-20261129-083922`, then MeetIQApi restarted (4.8 s down). The API DLL matches the backup. The site is served and has none of the new code.
+- **Data:** nothing to undo. Nobody had been made host in between (no `COHOST_ASSIGNED` audit rows).
+- **Source:**
+  - The code changes were undone in the working copy.
+  - The full change is kept as `git-diff.patch` in that backup folder, together with the browser test `cohost-and-self-present.mjs`, in case it is wanted later.
+
+## 29 Nov 2026, 08:41 IST — DEPLOYED (later reverted, see above): Make host (several hosts) and no "hall of mirrors" when presenting
+
+- **Presenting:** the presenter no longer sees their own screen share. Sharing the whole screen made the meeting window show the screen, which showed the window again and again, for everyone. The presenter now sees "You are presenting to everyone" with **Stop presenting** and **Show preview** (`SelfPresenting` in `pages/room/MeetingRoom.tsx`). Viewers are unchanged.
+- **Make host:**
+  - In the participants list, any host can make any colleague in the meeting a host as well. The current host stays host, and there can be any number of hosts.
+  - **Remove host** takes it back. The organiser (`HOST`) always stays host.
+  - Added hosts are stored as `COHOST` (same permissions as before: admit, mute, remove, lock, record, end) and are shown as **Host** everywhere (room, meeting details).
+  - The new host gets the controls at once, with no reconnect.
+  - New endpoints: `POST /meetings/{id}/room/participants/{identity}/cohost` and `.../cohost/remove`, audited `COHOST_ASSIGNED` / `COHOST_REMOVED`.
+  - Only colleagues can be host (customers and guests cannot, as before: `CK_MeetingParticipants_HostIsEmployee`).
+  - The old hand-over "Make host" (host lost host) is no longer offered in the room. The `host-transfer` endpoint is kept.
+- **Tests:**
+  - backend 165/165 (new `Hosts_can_make_any_colleague_host_...`);
+  - new `room/cohost-and-self-present.mjs` 4/4;
+  - `room` 11/11, `screen-share-mobile` 4/4;
+  - `recording/goodday-fixes-4.mjs` G4-03 updated to the new behaviour (not run: needs the _Rec environment).
+- **Test environment notes:**
+  - FFmpeg moved to `C:\ffmpeg\bin`: run backend tests with `OIC_FFMPEG_DIR=C:/ffmpeg/bin` and `OIC_TEST_DATA_PATH`.
+  - The test LiveKit `node_ip` must match the current `vEthernet (nat)` address after a reboot.
+- **Deploy:** API swap (4.6 s down) + `npm run build`; no database change. Backup `deploy\_backup-20261129-083922`.
+- **Rollback:** copy `api` (excluding appsettings) and `frontend-dist` back from the backup, then restart MeetIQApi.
+
 ## 25 Nov 2026, 15:42 IST — DEPLOYED: Chats list shows only chats with messages
 
 - Searching for or picking a colleague (list search, favourites, New chat, group member list) no longer creates a conversation. It opens a draft (`pages/chat/DraftChat.tsx`), and nothing is saved or listed.

@@ -310,7 +310,7 @@ export function PeoplePanel({
                     <p className="truncate text-[13.5px] font-semibold">{w.name}</p>
                     <p className="text-[11.5px] text-white/55">
                       {w.type === 'CUSTOMER' ? 'Customer' : w.type === 'EMPLOYEE' ? 'Colleague (not invited)' : 'Guest'}
-                      {w.viaLink ? ' · via meeting link' : ''} · waiting since {formatTime(w.enteredUtc, 'Asia/Kolkata')}
+                      {w.viaLink ? ' · via meeting link' : ''}{w.rejoin ? ' · asking to rejoin' : ''} · waiting since {formatTime(w.enteredUtc, 'Asia/Kolkata')}
                     </p>
                   </div>
                   <button type="button" disabled={busy === w.id} onClick={() => void decide(w, false)} className="h-8 rounded-md px-2.5 text-[12.5px] font-semibold text-white/70 hover:bg-white/10 hover:text-white" data-testid="waiting-reject">

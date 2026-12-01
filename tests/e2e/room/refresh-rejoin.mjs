@@ -1,5 +1,7 @@
 // 19 Nov 2026: refreshing the page during a meeting (Chrome, Safari, the Android app) dropped the person to the "Join now" /
 // "Ready to join?" screen; they had to join again. Now a refresh goes straight back into the meeting (room/rejoin.ts).
+// 1 Dec 2026: SUPERSEDED for customers/guests/link joiners - a refresh now puts them in the waiting room for host approval
+// (rejoin-approval.mjs). RR-01, RR-02 and RR-06 below describe the old behaviour and are expected to fail; RR-03-RR-05 still apply.
 // Isolated environment only (LocalDB *_Room, API 7191, Vite 5175, room-test LiveKit 7890 - never production 7880).
 // Run:  cd "E:\Beeinsured.com\MeetIQ\tests\e2e"; node room\refresh-rejoin.mjs
 setTimeout(() => { console.log('WATCHDOG: test still running after 8 min - giving up'); process.exit(2) }, 8 * 60_000).unref()

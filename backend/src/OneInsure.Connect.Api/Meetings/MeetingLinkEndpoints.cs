@@ -522,9 +522,10 @@ public static class MeetingLinkEndpoints
         if (ctx.User.Identity?.IsAuthenticated != true || !(ctx.User.Can("meetings.view.own") || ctx.User.Can("meetings.view.all"))) return (null, null);
         var me = await Actor.LoadAsync(c, ctx.User);
         if (me.EmployeeId is null) return (null, null);
-        var p = await c.QuerySingleOrDefaultAsync<Mine>("""
+        // Rejoin approval (1 Dec 2026): an admission is used up once they have been in the room, so coming back asks again.
+        var p = await c.QuerySingleOrDefaultAsync<Mine>($"""
             SELECT p.ParticipantId, p.IsBlocked,
-                   CAST(CASE WHEN p.AdmissionRequired = 1 AND NOT EXISTS (SELECT 1 FROM mtg.WaitingRoomEntries w WHERE w.ParticipantId = p.ParticipantId AND w.[Status] = 'ADMITTED')
+                   CAST(CASE WHEN p.AdmissionRequired = 1 AND p.[Role] NOT IN ('HOST', 'COHOST') AND NOT {RoomEndpoints.HasUnusedAdmissionSql}
                         THEN 1 ELSE 0 END AS BIT) AS NeedsAdmission
             FROM mtg.MeetingParticipants p WHERE p.MeetingId = @meetingId AND p.EmployeeId = @e
             """, new { meetingId, e = me.EmployeeId });
@@ -591,7 +592,7 @@ public static class MeetingLinkEndpoints
         // Serialised per meeting (UPDLOCK on the link row), so the cap holds under concurrent requests.
         await c.ExecuteAsync("UPDATE mtg.MeetingLinks SET UseCount = UseCount + 1, LastUsedUtc = @now WHERE LinkId = @id", new { now, id = l.LinkId }, tx);
         var joiners = await c.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM mtg.MeetingParticipants WHERE MeetingId = @m AND JoinSource = 'LINK'", new { m = l.MeetingId }, tx);
-        if (mine is null && joiners >= s.Meetings.MaxLinkJoiners)
+        if (mine is null && s.Meetings.MaxLinkJoiners > 0 && joiners >= s.Meetings.MaxLinkJoiners)
         {
             tx.Rollback();
             return Db_.Conflict("This meeting has reached the number of people who can join through its link. Contact the organiser.");

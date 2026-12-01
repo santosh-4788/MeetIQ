@@ -308,6 +308,57 @@ public sealed class RoomTests(ApiFixture fx)
         Assert.Equal("TOO_EARLY", (await Json(early)).GetProperty("reason").GetString());
     }
 
+    /// <summary>The participant was in the LiveKit room (what the participant_joined webhook records).</summary>
+    Task WasInRoom(long mid, string email) => Exec("""
+        INSERT mtg.MeetingAttendance (MeetingId, ParticipantId, JoinedUtc, LeftUtc, LeaveReason, ClientInfo)
+        SELECT @mid, ParticipantId, SYSUTCDATETIME(), SYSUTCDATETIME(), 'LEFT', CONCAT('livekit:test-', NEWID()) FROM mtg.MeetingParticipants WHERE MeetingId = @mid AND GuestEmail = @email
+        """, new { mid, email });
+
+    [Fact]
+    public async Task Rejoining_after_being_in_the_room_needs_the_host_again_with_or_without_a_waiting_room()
+    {
+        var host = await SignedIn("rhost@test.invalid");
+
+        // Waiting room on: admitted once, an unused admission still lets them in (connection failed before they got in) ...
+        var m = await Book(host, 511, "Rejoin review", guests: [new { name = "Rita Rejoin", email = "rita.room@test.invalid" }]);
+        var rita = await fx.NewClientAsync();
+        var token = await GuestToken(m.Mid, "rita.room@test.invalid");
+        Assert.Equal("WAITING", (await Json(await rita.PostAsync($"/api/v1/join/{token}/enter", new { }))).GetProperty("status").GetString());
+        var first = (await Json(await host.Http.GetAsync($"/api/v1/meetings/{m.Id}/room/waiting"))).GetProperty("items")[0];
+        Assert.False(first.GetProperty("rejoin").GetBoolean());
+        Assert.Equal(HttpStatusCode.NoContent, (await host.PostAsync($"/api/v1/meetings/{m.Id}/room/waiting/{first.GetProperty("id").GetString()}/admit")).StatusCode);
+        Assert.Equal("ADMITTED", (await Json(await rita.PostAsync($"/api/v1/join/{token}/enter", new { }))).GetProperty("status").GetString());
+
+        // ... but once they have been in the room and come back, they wait for a host again, and the hosts are told it is a rejoin.
+        await WasInRoom(m.Mid, "rita.room@test.invalid");
+        var back = await rita.PostAsync($"/api/v1/join/{token}/enter", new { });
+        Assert.Equal(HttpStatusCode.Accepted, back.StatusCode);
+        var backEntry = (await Json(back)).GetProperty("entryId").GetString()!;
+        Assert.Equal(HttpStatusCode.Forbidden, (await rita.Http.GetAsync($"/api/v1/join/{token}/chat")).StatusCode); // old admission used up
+        var waiting = (await Json(await host.Http.GetAsync($"/api/v1/meetings/{m.Id}/room/waiting"))).GetProperty("items")[0];
+        Assert.True(waiting.GetProperty("rejoin").GetBoolean());
+        Assert.Equal(1, await Count("SELECT COUNT(*) FROM mtg.MeetingNotifications WHERE MeetingId = @mid AND [Type] = 'ADMIT_REQUEST' AND Title LIKE N'%asking to rejoin%'", new { mid = m.Mid }));
+        // Rejected: stays out.
+        Assert.Equal(HttpStatusCode.NoContent, (await host.PostAsync($"/api/v1/meetings/{m.Id}/room/waiting/{waiting.GetProperty("id").GetString()}/reject")).StatusCode);
+        Assert.Equal("REJECTED", (await Json(await rita.Http.GetAsync($"/api/v1/join/{token}/entry/{backEntry}"))).GetProperty("status").GetString());
+        Assert.Equal(HttpStatusCode.Forbidden, (await rita.PostAsync($"/api/v1/join/{token}/enter", new { })).StatusCode);
+
+        // Waiting room off: the first join is direct as before, a rejoin after being in the room waits for a host.
+        var open = await Book(host, 512, "Rejoin open", guests: [new { name = "Ravi Return", email = "ravi.room@test.invalid" }], waitingRoom: false);
+        var ravi = await fx.NewClientAsync();
+        var raviToken = await GuestToken(open.Mid, "ravi.room@test.invalid");
+        Assert.Equal("ADMITTED", (await Json(await ravi.PostAsync($"/api/v1/join/{raviToken}/enter", new { }))).GetProperty("status").GetString());
+        await WasInRoom(open.Mid, "ravi.room@test.invalid");
+        var raviBack = await ravi.PostAsync($"/api/v1/join/{raviToken}/enter", new { });
+        Assert.Equal(HttpStatusCode.Accepted, raviBack.StatusCode);
+        var raviEntry = (await Json(raviBack)).GetProperty("entryId").GetString()!;
+        Assert.Equal(HttpStatusCode.Forbidden, (await ravi.Http.GetAsync($"/api/v1/join/{raviToken}/chat")).StatusCode); // not while waiting
+        var raviWaiting = (await Json(await host.Http.GetAsync($"/api/v1/meetings/{open.Id}/room/waiting"))).GetProperty("items")[0];
+        Assert.Equal(HttpStatusCode.NoContent, (await host.PostAsync($"/api/v1/meetings/{open.Id}/room/waiting/{raviWaiting.GetProperty("id").GetString()}/admit")).StatusCode);
+        Assert.Equal("ADMITTED", (await Json(await ravi.Http.GetAsync($"/api/v1/join/{raviToken}/entry/{raviEntry}"))).GetProperty("status").GetString());
+        Assert.Equal(HttpStatusCode.OK, (await ravi.Http.GetAsync($"/api/v1/join/{raviToken}/chat")).StatusCode);
+    }
+
     // ---- Host controls -------------------------------------------------------------------------------------------
 
     [Fact]

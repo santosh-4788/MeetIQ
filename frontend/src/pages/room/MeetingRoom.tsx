@@ -230,7 +230,7 @@ export function MeetingRoom({
         <OneConnectionGuard claim={claim} identityRef={identityRef} onReplaced={onReplaced} />
         <RoomShell connection={connection} meeting={meeting} backend={backend} onConnectFailed={(m) => exit({ kind: 'error', message: m })}
           onEnded={(endedBy) => exit({ kind: 'ended', endedBy, endedUtc: new Date().toISOString() })} />
-        {connection.canPublish && <PublishOnConnect media={connection.canPublishVideo === false ? { ...media, videoEnabled: false } : media} tracks={connection.canPublishVideo === false ? { audio: tracks.audio } : tracks} />}
+        {connection.canPublish && <PublishOnConnect host={connection.isHost} media={connection.canPublishVideo === false ? { ...media, videoEnabled: false } : media} tracks={connection.canPublishVideo === false ? { audio: tracks.audio } : tracks} />}
       </LayoutContextProvider>
       <RoomAudioRenderer />
       <DeviceHelpDialog />
@@ -472,7 +472,7 @@ function LeaveOnPageHide() {
  * Once connected: publishes the preview tracks (camera + microphone already running), or — when a preview was not
  * available — opens the chosen device, retrying once (some webcams need a moment after another capture stopped).
  */
-function PublishOnConnect({ media, tracks }: { media: MediaChoices; tracks: PreviewTracks }) {
+function PublishOnConnect({ media, tracks, host }: { media: MediaChoices; tracks: PreviewTracks; host?: boolean }) {
   const room = useRoomContext()
   const state = useConnectionState()
   const toast = useToast()
@@ -482,6 +482,14 @@ function PublishOnConnect({ media, tracks }: { media: MediaChoices; tracks: Prev
     done.current = true
     const lp = room.localParticipant
     const retry = enableDevice
+    // Large meetings (1 Dec 2026): above LARGE_MEETING people, attendees join with camera and microphone off so the video
+    // server and everyone's connection are not overloaded. Hosts/co-hosts are unaffected; anyone can turn them on.
+    if (!host && room.remoteParticipants.size >= LARGE_MEETING && (media.audioEnabled || media.videoEnabled || tracks.audio || tracks.video)) {
+      tracks.audio?.stop()
+      tracks.video?.stop()
+      toast.success('This is a large meeting, so you joined with your camera and microphone off. Turn them on when you need to speak.')
+      return
+    }
     void (async () => {
       try {
         if (tracks.audio) await lp.publishTrack(tracks.audio, { source: Track.Source.Microphone })
@@ -496,9 +504,12 @@ function PublishOnConnect({ media, tracks }: { media: MediaChoices; tracks: Prev
         notifyDevice(toast, 'camera', e)
       }
     })()
-  }, [state, room, media, tracks, toast])
+  }, [state, room, media, tracks, toast, host])
   return null
 }
+
+/** People already in the room at which a newly joining attendee starts with camera and microphone off. */
+const LARGE_MEETING = 50
 
 // ---- Shared room state --------------------------------------------------------------------------------------------
 
@@ -641,7 +652,7 @@ function useWaiting(host: RoomBackend['host']) {
     host
       .waiting()
       .then((list) => {
-        list.filter((x) => !known.current.has(x.id)).forEach((x) => toast.success(`${x.name} is waiting to join.`))
+        list.filter((x) => !known.current.has(x.id)).forEach((x) => toast.success(x.rejoin ? `${x.name} is asking to rejoin.` : `${x.name} is waiting to join.`))
         known.current = new Set(list.map((x) => x.id))
         setItems(list)
       })

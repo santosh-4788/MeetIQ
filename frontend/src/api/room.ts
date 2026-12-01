@@ -47,7 +47,7 @@ export type JoinResponse = { connection: RoomConnection; meeting: RoomMeetingInf
 
 export type ChatItem = { identity: string | null; name: string; body: string; sentUtc: string; isSystem: boolean }
 
-export type WaitingEntry = { id: string; participantId: string; type: ParticipantType; name: string; enteredUtc: string; viaLink?: boolean }
+export type WaitingEntry = { id: string; participantId: string; type: ParticipantType; name: string; enteredUtc: string; viaLink?: boolean; rejoin?: boolean }
 
 export type MuteSource = 'MICROPHONE' | 'CAMERA' | 'SCREEN_SHARE'
 

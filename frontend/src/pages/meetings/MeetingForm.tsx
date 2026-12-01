@@ -35,7 +35,7 @@ import './schedule.css'
 type RecordingOption = { category: string; policyCode: string; policyTitle: string; enabled: boolean; requirement: string; consentMode?: 'CONSENT_REQUIRED' | 'NOTIFICATION_ONLY' }
 
 const DURATIONS = [15, 30, 45, 60, 90, 120, 180, 240, 300, 360, 420, 480]
-const MAX_GUESTS = 20
+const MAX_GUESTS = 100
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
 
 /** The "Repeat" section's draft state. `null` means "does not repeat". New meetings only (see MeetingForm). */
@@ -769,7 +769,7 @@ function ParticipantsCard({
           onChange={(p) => p && setPeople((xs) => (xs.some((x) => x.id === p.id) ? xs : [...xs, p]))}
           excludeIds={people.map((p) => p.id)}
           error={errors.employeeIds || undefined}
-          hint="Search by name or employee code. Up to 100 colleagues."
+          hint="Search by name or employee code. Up to 500 colleagues."
         />
         <ul className="flex flex-col gap-1.5">
           {user && (
