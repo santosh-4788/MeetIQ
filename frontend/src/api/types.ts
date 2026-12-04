@@ -100,6 +100,8 @@ export type MeetingSummary = {
   /** Phase 4: I am a participant and the video room is open now. */
   joinable?: boolean
   joinOpensUtc?: string
+  /** The user takes part (false: a meeting an admin only sees). Absent from older API versions / the demo adapter. */
+  mine?: boolean
 }
 
 export type ActivityItem = {
@@ -114,6 +116,8 @@ export type DashboardSummary = {
   generatedUtc: string
   kpis: {
     totalEmployees: number
+    /** Set when the count is the user's team (no employees.manage): the department name(s), e.g. "PLVC". */
+    employeesScope?: string | null
     todaysMeetings: number
     upcomingMeetings: number
     internalMeetings: number
@@ -132,8 +136,12 @@ export type DashboardSummary = {
   recordingStatus: { completed: number; processing: number; pending: number; failed: number }
 }
 
+export type TeamMember = { name: string; employeeCode: string; designation: string; department: string; isMe: boolean; reportsToMe: boolean; isHead: boolean }
+
 export interface DashboardApi {
   getSummary(): Promise<DashboardSummary>
+  /** The people behind the "My Team" tile (users without employees.manage). */
+  getTeam?(): Promise<TeamMember[]>
 }
 
 // ---- Shared ----------------------------------------------------------------

@@ -1,4 +1,4 @@
-﻿using System.Data;
+using System.Data;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -83,17 +83,56 @@ public static class RoomEndpoints
         g.MapPost("/room/participants/{identity}/unmute-request", RequestUnmute);
         g.MapPost("/room/participants/{identity}/remove", Remove);
         g.MapPost("/room/end", End);
+        g.MapPost("/room/extend", Extend);
         g.MapPost("/room/host-transfer/{identity}", TransferHost);
         g.MapPost("/room/lock", SetLocked);
+        g.MapPost("/room/screen-companion", EmployeeScreenCompanion);
 
         // Customers and guests: the personal invitation token is their credential (no account, no session).
-        var j = api.MapGroup("/join/{token}");
+        var j = api.MapGroup("/join/" + Tokens.LinkTokenRoute);
         j.MapPost("/enter", GuestEnter).RequireRateLimiting(NotificationEndpoints.JoinRateLimit);
         j.MapGet("/entry/{entryId}", GuestPoll).RequireRateLimiting(GuestRateLimit);
         j.MapPost("/entry/{entryId}/leave", GuestLeave).RequireRateLimiting(GuestRateLimit);
         j.MapGet("/chat", GuestChatHistory).RequireRateLimiting(GuestRateLimit);
         j.MapPost("/chat", GuestPostChat).RequireRateLimiting(GuestRateLimit);
+        j.MapPost("/screen-companion", GuestScreenCompanion).RequireRateLimiting(GuestRateLimit);
         return api;
+    }
+
+    // ---- Phone screen sharing (Android app) ------------------------------------------------------------------------
+
+    /// <summary>
+    /// POST /meetings/{id}/room/screen-companion — the Android app's screen-only connection for the signed-in participant
+    /// (see <see cref="ScreenCompanion"/>). Only in a live meeting, only for someone who may present.
+    /// </summary>
+    static async Task<IResult> EmployeeScreenCompanion(Guid id, RoomServices s, HttpContext ctx, CancellationToken ct)
+    {
+        if (!s.LiveKit.IsConfigured) return Unavailable();
+        using var c = await s.Db.OpenAsync(ct);
+        var (caller, error) = await CallerAsync(c, id, ctx, hostOnly: false);
+        if (caller is null) return error!;
+        return await ScreenCompanionAsync(c, s, caller.Meeting, caller.Participant!, ctx, caller.Me.UserId, "USER");
+    }
+
+    /// <summary>POST /join/{token}/screen-companion — the same for a customer or guest who is in the meeting (admitted).</summary>
+    static async Task<IResult> GuestScreenCompanion(string token, RoomServices s, HttpContext ctx, CancellationToken ct)
+    {
+        if (!s.LiveKit.IsConfigured) return Unavailable();
+        using var c = await s.Db.OpenAsync(ct);
+        var g = await AdmittedGuestAsync(c, s, token);
+        if (g is null) return Problems.Create(403, "FORBIDDEN", "Presenting is available once you are in the meeting.");
+        return await ScreenCompanionAsync(c, s, g.Value.M, g.Value.P, ctx, null, "CUSTOMER"); // audit actor type for customers and guests
+    }
+
+    static async Task<IResult> ScreenCompanionAsync(IDbConnection c, RoomServices s, RoomMeeting m, RoomParticipant p, HttpContext ctx, long? userId, string actorType)
+    {
+        if (m.Status != "LIVE") return Problems.Create(409, "CONFLICT", "You can present once the meeting has started.");
+        // Same rule as the browser's Present button (Connection): anyone allowed to speak may present.
+        if (!p.CanPublish) return Problems.Create(403, "FORBIDDEN", "You cannot present in this meeting.");
+        var (token, exp, identity) = s.Tokens.CreateScreenCompanionToken(m.LiveKitRoomName, p.Identity, p.Name, s.Clock.UtcNow);
+        await Audit.WriteAsync(c, actorType, userId, "ROOM_SCREEN_APP_TOKEN_ISSUED", "Meeting", m.PublicId.ToString(),
+            "Phone screen sharing (app) started", ClientInfo.From(ctx).Ip, newValues: new { participantId = p.Identity, screenIdentity = identity });
+        return Results.Ok(new { url = s.LiveKit.PublicUrl, token, identity, name = p.Name, expiresUtc = exp });
     }
 
     /// <summary>Everything the room endpoints need, resolved once per request.</summary>
@@ -121,7 +160,7 @@ public static class RoomEndpoints
     static IResult InvalidLink() => Problems.Create(404, "NOT_FOUND", "This invitation link is invalid, has expired or was withdrawn.");
     static IResult HostOnly() => Problems.Create(403, "FORBIDDEN", "Only the host or a co-host can do this.");
 
-    static bool IsHostRole(string role) => role is "HOST" or "COHOST";
+    internal static bool IsHostRole(string role) => role is "HOST" or "COHOST";
 
     static async Task<RoomMeeting?> FindVisibleAsync(IDbConnection c, Guid id, Actor me) =>
         await c.QuerySingleOrDefaultAsync<RoomMeeting>($"""
@@ -138,9 +177,9 @@ public static class RoomEndpoints
             WHERE p.MeetingId = @meetingId AND p.EmployeeId = @employeeId AND p.IsBlocked = 0
             """, new { meetingId, employeeId });
 
-    sealed record Caller(Actor Me, RoomMeeting Meeting, RoomParticipant? Participant);
+    internal sealed record Caller(Actor Me, RoomMeeting Meeting, RoomParticipant? Participant);
 
-    static async Task<(Caller? Caller, IResult? Error)> CallerAsync(IDbConnection c, Guid id, HttpContext ctx, bool hostOnly)
+    internal static async Task<(Caller? Caller, IResult? Error)> CallerAsync(IDbConnection c, Guid id, HttpContext ctx, bool hostOnly)
     {
         var me = await Actor.LoadAsync(c, ctx.User);
         var m = await FindVisibleAsync(c, id, me);
@@ -151,11 +190,13 @@ public static class RoomEndpoints
         return (new Caller(me, m, p), null);
     }
 
-    static object MeetingDto(RoomMeeting m, string? status = null) => new
+    static object MeetingDto(RoomServices s, RoomMeeting m, string? status = null) => new
     {
         id = m.PublicId, title = m.Title, meetingCode = m.MeetingCode, category = m.Category, categoryGroup = MeetingEndpoints.CategoryGroup(m.Category),
         status = status ?? m.Status, startUtc = m.StartUtc, endUtc = m.EndUtc, timeZoneId = m.TimeZoneId, hostName = m.HostName, waitingRoomEnabled = m.WaitingRoomEnabled,
         kind = m.MeetingKind, audioOnly = m.IsAudioOnly, locked = m.IsLocked,
+        // When the server ends the call by itself if nobody extends it (null = never; see MeetingAutoEndWorker).
+        autoEndUtc = MeetingAutoEnd.AutoEndUtc(m.EndUtc, s.Meetings),
     };
 
     /// <summary>A returning participant (already attended, or already sat in the waiting room before) is never turned away by
@@ -166,13 +207,30 @@ public static class RoomEndpoints
                      OR EXISTS (SELECT 1 FROM mtg.WaitingRoomEntries WHERE ParticipantId = @p AND [Status] = 'ADMITTED') THEN 1 ELSE 0 END
             """, new { p = participantId }) == 1;
 
+    /// <summary>Rejoin approval: has this participant been in the LiveKit room (attendance from the webhook), at or after
+    /// <paramref name="sinceUtc"/> when given (an admission that was then used).</summary>
+    internal static async Task<bool> AttendedSinceAsync(IDbConnection c, long participantId, DateTime? sinceUtc) =>
+        await c.ExecuteScalarAsync<int>("""
+            SELECT CASE WHEN EXISTS (SELECT 1 FROM mtg.MeetingAttendance WHERE ParticipantId = @p AND (@since IS NULL OR JoinedUtc >= DATEADD(SECOND, -2, @since))) THEN 1 ELSE 0 END
+            """, new { p = participantId, since = sinceUtc }) == 1;
+
+    /// <summary>SQL: a participant who must be let in by a host has an admission they have not used yet (no attendance since).</summary>
+    internal const string HasUnusedAdmissionSql = """
+        EXISTS (SELECT 1 FROM mtg.WaitingRoomEntries w WHERE w.ParticipantId = p.ParticipantId AND w.[Status] = 'ADMITTED'
+                AND NOT EXISTS (SELECT 1 FROM mtg.MeetingAttendance a WHERE a.ParticipantId = w.ParticipantId AND a.JoinedUtc >= DATEADD(SECOND, -2, w.DecidedUtc)))
+        """;
+
     static IResult Locked() => Problems.Create(403, "FORBIDDEN", "The host has locked this meeting. Nobody new can join right now.",
         new Dictionary<string, object?> { ["reason"] = "LOCKED" });
 
     static object Connection(RoomServices s, RoomMeeting m, RoomParticipant p, string name)
     {
         var isHost = IsHostRole(p.Role);
-        var screen = p.CanPublish && (isHost || p.CanScreenShare);
+        // Screen sharing in every meeting (12 Nov 2026, business decision): anyone allowed to speak may present - employees,
+        // customers and guests, in every category, audio-only included (audio-only removes the camera, never the screen).
+        // The per-participant CanScreenShare column is no longer consulted; whether the BROWSER can capture a screen is
+        // decided client-side (unsupported devices get an explanation instead of a broken button).
+        var screen = p.CanPublish;
         var metadata = JsonSerializer.Serialize(new { role = p.Role, type = p.Type });
         var (token, exp) = s.Tokens.CreateParticipantToken(new ParticipantGrant(m.LiveKitRoomName, p.Identity, name, metadata, p.CanPublish, screen, isHost, !m.IsAudioOnly), s.Clock.UtcNow);
         return new
@@ -193,7 +251,7 @@ public static class RoomEndpoints
         catch (LiveKitUnavailableException e) { return Unavailable(e.Message); }
     }
 
-    static async Task<List<string>> HostIdentitiesAsync(IDbConnection c, long meetingId) =>
+    internal static async Task<List<string>> HostIdentitiesAsync(IDbConnection c, long meetingId) =>
         (await c.QueryAsync<string>("SELECT LiveKitIdentity FROM mtg.MeetingParticipants WHERE MeetingId = @meetingId AND [Role] IN ('HOST', 'COHOST')", new { meetingId })).ToList();
 
     /// <summary>Tells the hosts in the room to refresh their waiting list (event-driven, no polling of the database).</summary>
@@ -217,10 +275,11 @@ public static class RoomEndpoints
         var w = JoinWindow.Evaluate(m.Status, m.StartUtc, m.EndUtc, now, s.Meetings);
         if (!w.Joinable) return NotJoinable(w);
         if (m.IsLocked && !IsHostRole(p.Role) && !await HasAttendedAsync(c, p.ParticipantId)) return Locked();
-        // Colleagues who came in through the shared link (not invited) are let in by a host first, like guests.
-        if (await c.ExecuteScalarAsync<int>("""
-                SELECT COUNT(*) FROM mtg.MeetingParticipants p WHERE p.ParticipantId = @id AND p.AdmissionRequired = 1
-                AND NOT EXISTS (SELECT 1 FROM mtg.WaitingRoomEntries w WHERE w.ParticipantId = p.ParticipantId AND w.[Status] = 'ADMITTED')
+        // Colleagues who came in through the shared link (not invited) are let in by a host first, like guests - and again each
+        // time they come back after being in the room (rejoin approval, 1 Dec 2026). Hosts/co-hosts are never held back.
+        if (await c.ExecuteScalarAsync<int>($"""
+                SELECT COUNT(*) FROM mtg.MeetingParticipants p WHERE p.ParticipantId = @id AND p.AdmissionRequired = 1 AND p.[Role] NOT IN ('HOST', 'COHOST')
+                AND NOT {HasUnusedAdmissionSql}
                 """, new { id = p.ParticipantId }) > 0)
             return Problems.Create(403, "FORBIDDEN", "A host has to let you in first. Open the meeting link again and ask to join.",
                 new Dictionary<string, object?> { ["reason"] = "ADMISSION_REQUIRED" });
@@ -230,23 +289,37 @@ public static class RoomEndpoints
         var ip = ClientInfo.From(ctx).Ip;
         if (IsHostRole(p.Role) && m.Status == "SCHEDULED")
         {
+            // Started early (allowed up to JoinEarlyMinutes before the start): the booked duration counts from the actual start,
+            // so the end-time countdown, the host's Extend/End prompt and the automatic end come after the length the organiser
+            // chose - not at the originally booked end (GoodDay CVPJMP, reopened 13 Nov: a 09:15-09:30 meeting started at 09:02
+            // showed nothing "after 15 minutes"). A late start keeps its booked end (the host is prompted to extend).
+            var early = now < m.StartUtc;
+            var duration = m.EndUtc - m.StartUtc;
             var started = await c.ExecuteAsync("""
-                UPDATE mtg.Meetings SET [Status] = 'LIVE', ActualStartUtc = COALESCE(ActualStartUtc, @now), ModifiedUtc = SYSUTCDATETIME(), ModifiedByUserId = @user
+                UPDATE mtg.Meetings SET [Status] = 'LIVE', ActualStartUtc = COALESCE(ActualStartUtc, @now),
+                    ScheduledStartUtc = CASE WHEN @early = 1 THEN @now ELSE ScheduledStartUtc END,
+                    ScheduledEndUtc = CASE WHEN @early = 1 THEN @newEnd ELSE ScheduledEndUtc END,
+                    ModifiedUtc = SYSUTCDATETIME(), ModifiedByUserId = @user
                 WHERE MeetingId = @id AND [Status] = 'SCHEDULED'
-                """, new { now, user = me.UserId, id = m.MeetingId });
+                """, new { now, user = me.UserId, id = m.MeetingId, early, newEnd = now + duration });
             if (started > 0)
-                await Audit.WriteAsync(c, "USER", me.UserId, "MEETING_STARTED", "Meeting", id.ToString(), "Meeting started (host joined)", ip);
+            {
+                await Audit.WriteAsync(c, "USER", me.UserId, "MEETING_STARTED", "Meeting", id.ToString(),
+                    early ? $"Meeting started early (host joined); the {(int)Math.Round(duration.TotalMinutes)}-minute slot now runs from the actual start" : "Meeting started (host joined)", ip,
+                    newValues: early ? new { bookedStartUtc = m.StartUtc, bookedEndUtc = m.EndUtc, startUtc = now, endUtc = now + duration } : null);
+                if (early) m = m with { StartUtc = now, EndUtc = now + duration };
+            }
             status = "LIVE";
         }
         var connection = Connection(s, m, p, p.Name);
         await Audit.WriteAsync(c, "USER", me.UserId, "MEETING_JOIN_TOKEN_ISSUED", "Meeting", id.ToString(), $"Room access granted ({p.Role.ToLowerInvariant()})", ip,
             newValues: new { participantId = p.Identity, role = p.Role, ttlMinutes = s.LiveKit.TokenTtlMinutes });
-        return Results.Ok(new { connection, meeting = MeetingDto(m, status) });
+        return Results.Ok(new { connection, meeting = MeetingDto(s, m, status) });
     }
 
     // ---- Waiting room (host side) --------------------------------------------------------------------------------
 
-    sealed record WaitingRow(long EntryId, DateTime EnteredUtc, string Identity, string Type, string Name, string JoinSource);
+    sealed record WaitingRow(long EntryId, DateTime EnteredUtc, string Identity, string Type, string Name, string JoinSource, bool Rejoin);
 
     static async Task<IResult> WaitingList(Guid id, RoomServices s, HttpContext ctx, CancellationToken ct)
     {
@@ -255,7 +328,8 @@ public static class RoomEndpoints
         if (caller is null) return error!;
         var rows = await c.QueryAsync<WaitingRow>("""
             SELECT w.EntryId, w.EnteredUtc, p.LiveKitIdentity AS [Identity], p.ParticipantType AS Type, COALESCE(e.DisplayName, cu.FullName, p.GuestName) AS Name,
-                   p.JoinSource
+                   p.JoinSource,
+                   CAST(CASE WHEN EXISTS (SELECT 1 FROM mtg.MeetingAttendance a WHERE a.ParticipantId = p.ParticipantId) THEN 1 ELSE 0 END AS BIT) AS Rejoin
             FROM mtg.WaitingRoomEntries w JOIN mtg.MeetingParticipants p ON p.ParticipantId = w.ParticipantId
             LEFT JOIN crm.Customers cu ON cu.CustomerId = p.CustomerId LEFT JOIN org.Employees e ON e.EmployeeId = p.EmployeeId
             WHERE w.MeetingId = @m AND w.[Status] = 'WAITING'
@@ -264,7 +338,7 @@ public static class RoomEndpoints
         return Results.Ok(new
         {
             waitingRoomEnabled = caller.Meeting.WaitingRoomEnabled,
-            items = rows.Select(r => new { id = s.Ids.Protect(r.EntryId), participantId = r.Identity, type = r.Type, name = r.Name, enteredUtc = r.EnteredUtc, viaLink = r.JoinSource == "LINK" }),
+            items = rows.Select(r => new { id = s.Ids.Protect(r.EntryId), participantId = r.Identity, type = r.Type, name = r.Name, enteredUtc = r.EnteredUtc, viaLink = r.JoinSource == "LINK", rejoin = r.Rejoin }),
         });
     }
 
@@ -372,6 +446,9 @@ public static class RoomEndpoints
         bool removed;
         try { removed = await s.Rooms.RemoveParticipantAsync(caller.Meeting.LiveKitRoomName, identity, ct); }
         catch (LiveKitUnavailableException e) { return Unavailable(e.Message); }
+        // Their phone screen sharing (Android app) goes with them.
+        try { await s.Rooms.RemoveParticipantAsync(caller.Meeting.LiveKitRoomName, ScreenCompanion.IdentityFor(identity), ct); }
+        catch (LiveKitUnavailableException) { /* the person is already removed; the screen connection cannot outlive the meeting */ }
         // A removed customer/guest must ask again: their earlier admission no longer lets them back in.
         await c.ExecuteAsync("UPDATE mtg.WaitingRoomEntries SET [Status] = 'LEFT' WHERE ParticipantId = @p AND [Status] IN ('WAITING', 'ADMITTED')", new { p = target.Value.ParticipantId });
         var block = input?.Block == true;
@@ -399,30 +476,54 @@ public static class RoomEndpoints
         var (caller, error) = await CallerAsync(c, id, ctx, hostOnly: true);
         if (caller is null) return error!;
         var m = caller.Meeting;
+        // Idempotent: a repeated "End for all" (double click, retry after a network drop) of a meeting that has already
+        // ended is a success, not an error - nothing is processed twice.
+        if (m.Status == "COMPLETED") return Results.NoContent();
         if (m.Status is not ("SCHEDULED" or "LIVE")) return Db_.Conflict("This meeting is not in progress.");
 
-        // Explicit stop rather than relying on the recorder noticing the room closed: a recording must never be left
-        // dangling in PROCESSING when the host ends the meeting.
-        if (await RecordingService.MeetingAsync(c, m.MeetingId) is { } recMeeting)
-            await recording.StopAsync(c, recMeeting, "Meeting ended", caller.Me.UserId, ClientInfo.From(ctx).Ip, ct);
-
-        try { await s.Rooms.DeleteRoomAsync(m.LiveKitRoomName, ct); }
+        try { await MeetingAutoEnd.CloseRoomAsync(c, m.MeetingId, m.LiveKitRoomName, s.Rooms, recording, caller.Me.UserId, ClientInfo.From(ctx).Ip, ct); }
         catch (LiveKitUnavailableException e) { return Unavailable(e.Message); }
 
-        var now = s.Clock.UtcNow;
         using var tx = c.BeginTransaction();
-        await c.ExecuteAsync("""
-            UPDATE mtg.Meetings SET [Status] = 'COMPLETED', ActualStartUtc = COALESCE(ActualStartUtc, @now),
-                ActualEndUtc = CASE WHEN ActualStartUtc IS NOT NULL AND ActualStartUtc > @now THEN ActualStartUtc ELSE @now END,
-                ModifiedUtc = SYSUTCDATETIME(), ModifiedByUserId = @user
-            WHERE MeetingId = @m AND [Status] IN ('SCHEDULED', 'LIVE');
-            UPDATE mtg.MeetingAttendance SET LeftUtc = CASE WHEN @now < JoinedUtc THEN JoinedUtc ELSE @now END, LeaveReason = 'MEETING_ENDED'
-            WHERE MeetingId = @m AND LeftUtc IS NULL;
-            UPDATE mtg.WaitingRoomEntries SET [Status] = 'LEFT' WHERE MeetingId = @m AND [Status] = 'WAITING';
-            """, new { now, user = caller.Me.UserId, m = m.MeetingId }, tx);
+        await MeetingAutoEnd.CompleteAsync(c, tx, m.MeetingId, s.Clock.UtcNow, caller.Me.UserId);
         await Audit.WriteAsync(c, "USER", caller.Me.UserId, "MEETING_ENDED", "Meeting", id.ToString(), "Host ended the meeting for everyone", ClientInfo.From(ctx).Ip, tx);
         tx.Commit();
         return Results.NoContent();
+    }
+
+    public sealed record ExtendInput(int Minutes);
+
+    /// <summary>
+    /// Host/co-host: pushes the scheduled end of a LIVE meeting back by 5-<see cref="MeetingOptions.MaxExtendMinutes"/> minutes
+    /// (from the later of the current end and now), which also moves the automatic end. Everyone in the room is told at once.
+    /// </summary>
+    static async Task<IResult> Extend(Guid id, ExtendInput input, RoomServices s, HttpContext ctx, CancellationToken ct)
+    {
+        using var c = await s.Db.OpenAsync(ct);
+        var (caller, error) = await CallerAsync(c, id, ctx, hostOnly: true);
+        if (caller is null) return error!;
+        var m = caller.Meeting;
+        if (input.Minutes < 5 || input.Minutes > s.Meetings.MaxExtendMinutes)
+            return Problems.Create(400, "VALIDATION_FAILED", $"Choose between 5 and {s.Meetings.MaxExtendMinutes} minutes.");
+        var now = s.Clock.UtcNow;
+        var newEnd = (m.EndUtc > now ? m.EndUtc : now).AddMinutes(input.Minutes);
+        if (newEnd - m.StartUtc > TimeSpan.FromHours(s.Meetings.MaxDurationHours))
+            return Db_.Conflict($"A meeting cannot run longer than {s.Meetings.MaxDurationHours} hours.");
+        using (var tx = c.BeginTransaction())
+        {
+            var n = await c.ExecuteAsync("""
+                UPDATE mtg.Meetings SET ScheduledEndUtc = @newEnd, ModifiedUtc = SYSUTCDATETIME(), ModifiedByUserId = @user
+                WHERE MeetingId = @m AND [Status] = 'LIVE'
+                """, new { newEnd, user = caller.Me.UserId, m = m.MeetingId }, tx);
+            if (n == 0) { tx.Rollback(); return Db_.Conflict("This meeting is not in progress."); }
+            await Audit.WriteAsync(c, "USER", caller.Me.UserId, "MEETING_EXTENDED", "Meeting", id.ToString(),
+                $"Host extended the meeting by {input.Minutes} min (ends {newEnd:yyyy-MM-dd HH:mm} UTC)", ClientInfo.From(ctx).Ip, tx,
+                newValues: new { previousEndUtc = m.EndUtc, endUtc = newEnd });
+            tx.Commit();
+        }
+        var autoEndUtc = MeetingAutoEnd.AutoEndUtc(newEnd, s.Meetings);
+        await s.Rooms.TrySendDataAsync(m.LiveKitRoomName, NoticeTopic, new { type = "end-changed", endUtc = newEnd, autoEndUtc, minutes = input.Minutes }, null, ct);
+        return Results.Ok(new { endUtc = newEnd, autoEndUtc });
     }
 
     /// <summary>
@@ -592,37 +693,46 @@ public static class RoomEndpoints
         }
         await c.ExecuteAsync("UPDATE mtg.MeetingInvitations SET UseCount = UseCount + 1, LastUsedUtc = @now WHERE InvitationId = @invitationId", new { now, invitationId });
 
-        if (!admission)
-        {
-            if (await EnsureRoomAsync(s, m, ct) is { } unavailable) return unavailable;
-            return Results.Ok(new { status = "ADMITTED", connection = Connection(s, m, p, name), meeting = MeetingDto(m) });
-        }
-
         var last = await c.QuerySingleOrDefaultAsync<(long EntryId, string Status, DateTime? DecidedUtc)?>("""
             SELECT TOP (1) EntryId, [Status], DecidedUtc FROM mtg.WaitingRoomEntries WHERE ParticipantId = @p ORDER BY EntryId DESC
             """, new { p = p.ParticipantId });
+
+        // Rejoin approval (1 Dec 2026, business requirement): a customer, guest or link joiner who has already been in this
+        // meeting and comes back through their link (after Leave, a closed tab, a page refresh or opening the link again)
+        // waits for a host again - also in meetings without a waiting room. Short network drops are not affected: the
+        // LiveKit client reconnects on its own without calling this endpoint. Hosts and co-hosts always rejoin directly.
+        // First-time arrivals are unchanged (waiting room only when the meeting has one or they came through the shared link).
+        var host = IsHostRole(p.Role);
+        var rejoining = !host && await AttendedSinceAsync(c, p.ParticipantId, null);
+
+        if (!admission && !rejoining)
+        {
+            if (await EnsureRoomAsync(s, m, ct) is { } unavailable) return unavailable;
+            return Results.Ok(new { status = "ADMITTED", connection = Connection(s, m, p, name), meeting = MeetingDto(s, m) });
+        }
+
         if (last is { Status: "REJECTED" } rejected && rejected.DecidedUtc > now.AddMinutes(-2))
             return Problems.Create(403, "FORBIDDEN", "The host has not let you in. You can ask again in a couple of minutes, or contact the organiser.");
 
-        // Reconnecting (network blip, closed tab, phone locked) with the same still-valid link: someone a host already
-        // admitted once goes straight back in - never queued again or re-asking the host, the same way an employee's
-        // own rejoin already worked (see HasAttendedAsync for that path). Only a first-time or newly-waiting arrival
-        // (or one who was previously rejected/left) goes through the waiting room below.
-        if (last is { Status: "ADMITTED" })
+        // An admission not yet used (admitted, but the connection failed before they got into the room) still lets them in;
+        // once they have been in the room after it, it is used up. Hosts and co-hosts keep theirs.
+        if (last is { Status: "ADMITTED" } admitted && (host || !await AttendedSinceAsync(c, p.ParticipantId, admitted.DecidedUtc)))
         {
             if (await EnsureRoomAsync(s, m, ct) is { } reEnterUnavailable) return reEnterUnavailable;
-            return Results.Ok(new { status = "ADMITTED", connection = Connection(s, m, p, name), meeting = MeetingDto(m) });
+            return Results.Ok(new { status = "ADMITTED", connection = Connection(s, m, p, name), meeting = MeetingDto(s, m) });
         }
 
         long entryId;
         if (last is { Status: "WAITING" } waiting) entryId = waiting.EntryId;
         else
         {
+            // The earlier admission is used up: chat and screen sharing wait for the new decision too.
+            await c.ExecuteAsync("UPDATE mtg.WaitingRoomEntries SET [Status] = 'LEFT' WHERE ParticipantId = @p AND [Status] = 'ADMITTED'", new { p = p.ParticipantId });
             entryId = await c.QuerySingleAsync<long>("""
                 INSERT mtg.WaitingRoomEntries (MeetingId, ParticipantId, EnteredUtc, [Status]) OUTPUT inserted.EntryId VALUES (@m, @p, @now, 'WAITING')
                 """, new { m = m.MeetingId, p = p.ParticipantId, now });
             // The hosts get an ADMIT_REQUEST notification (bell) and, if they are already in the room, a live data message.
-            var title = $"{name} is waiting to join: {m.Title}";
+            var title = rejoining ? $"{name} is asking to rejoin: {m.Title}" : $"{name} is waiting to join: {m.Title}";
             await c.ExecuteAsync("""
                 INSERT mtg.MeetingNotifications (RecipientUserId, MeetingId, [Type], Title, Body, LinkPath)
                 SELECT DISTINCT u.UserId, @m, 'ADMIT_REQUEST', @title, @body, @link
@@ -631,14 +741,16 @@ public static class RoomEndpoints
                 """, new
             {
                 m = m.MeetingId, title = title.Length > 200 ? title[..199] + "…" : title,
-                body = $"{p.Type switch { "CUSTOMER" => "Your customer", "EMPLOYEE" => "A colleague", _ => "A guest" }} is in the waiting room. Open the meeting room to admit them.",
+                body = $"{p.Type switch { "CUSTOMER" => "Your customer", "EMPLOYEE" => "A colleague", _ => "A guest" }} " +
+                       (rejoining ? "left the meeting and is asking to rejoin. Open the meeting room to admit them." : "is in the waiting room. Open the meeting room to admit them."),
                 link = $"/meetings/{m.PublicId}/room",
             });
-            await Audit.WriteAsync(c, "CUSTOMER", null, "WAITING_ROOM_ENTERED", "Meeting", m.PublicId.ToString(), $"{p.Type.ToLowerInvariant()} entered the waiting room",
+            await Audit.WriteAsync(c, "CUSTOMER", null, "WAITING_ROOM_ENTERED", "Meeting", m.PublicId.ToString(),
+                rejoining ? $"{p.Type.ToLowerInvariant()} asked to rejoin (waiting room)" : $"{p.Type.ToLowerInvariant()} entered the waiting room",
                 ClientInfo.From(ctx).Ip, newValues: new { participantId = p.Identity });
             await SignalWaitingChangedAsync(s, c, m, ct);
         }
-        return Results.Json(new { status = "WAITING", entryId = s.Ids.Protect(entryId, name), pollAfterMs = 3000, name, meeting = MeetingDto(m) }, statusCode: 202);
+        return Results.Json(new { status = "WAITING", entryId = s.Ids.Protect(entryId, name), pollAfterMs = 3000, name, meeting = MeetingDto(s, m) }, statusCode: 202);
     }
 
     /// <summary>GET /join/{token}/entry/{entryId} — WAITING, ADMITTED (with the LiveKit connection), REJECTED, LEFT or ENDED.</summary>
@@ -663,7 +775,7 @@ public static class RoomEndpoints
         }
         if (!s.LiveKit.IsConfigured) return Unavailable();
         if (await EnsureRoomAsync(s, m, ct) is { } unavailable) return unavailable;
-        return Results.Ok(new { status = "ADMITTED", connection = Connection(s, m, p, name ?? p.Name), meeting = MeetingDto(m) });
+        return Results.Ok(new { status = "ADMITTED", connection = Connection(s, m, p, name ?? p.Name), meeting = MeetingDto(s, m) });
     }
 
     static async Task<IResult> GuestLeave(string token, string entryId, RoomServices s, CancellationToken ct)
@@ -679,13 +791,16 @@ public static class RoomEndpoints
     }
 
     /// <summary>Guests may read and write the chat only once they are in the meeting (admitted, or no waiting room).</summary>
-    static async Task<(RoomMeeting M, RoomParticipant P)?> AdmittedGuestAsync(IDbConnection c, RoomServices s, string token)
+    internal static async Task<(RoomMeeting M, RoomParticipant P)?> AdmittedGuestAsync(IDbConnection c, RoomServices s, string token)
     {
         var g = await GuestAsync(c, token, s.Clock.UtcNow, countUse: false);
         if (g is null) return null;
         var (m, p, _, admission) = g.Value;
-        if (admission && await c.ExecuteScalarAsync<int>(
-                "SELECT COUNT(*) FROM mtg.WaitingRoomEntries WHERE ParticipantId = @p AND [Status] = 'ADMITTED'", new { p = p.ParticipantId }) == 0)
+        // Also without a waiting room once they have asked to rejoin (they have entries): only an admission counts then.
+        if (await c.ExecuteScalarAsync<int>("""
+                SELECT CASE WHEN (@admission = 1 OR EXISTS (SELECT 1 FROM mtg.WaitingRoomEntries WHERE ParticipantId = @p))
+                             AND NOT EXISTS (SELECT 1 FROM mtg.WaitingRoomEntries WHERE ParticipantId = @p AND [Status] = 'ADMITTED') THEN 1 ELSE 0 END
+                """, new { p = p.ParticipantId, admission }) == 1)
             return null;
         return (m, p);
     }

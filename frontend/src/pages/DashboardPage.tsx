@@ -5,11 +5,12 @@ import {
   Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts'
 import {
-  ArrowRight, CalendarCheck, CalendarClock, CalendarDays, CalendarPlus, ChevronDown, ChevronRight, ChevronUp, CircleAlert, CircleCheck, Clapperboard, Clock,
+  ArrowRight, CalendarCheck, CalendarClock, CalendarDays, ChevronDown, ChevronRight, ChevronUp, CircleAlert, CircleCheck, Clapperboard, Clock,
   Handshake, Hourglass, LogIn, RefreshCw, UserCheck, Users, Video, Radio,
 } from 'lucide-react'
 import { dashboardApi } from '../api'
-import type { ActivityItem, DashboardSummary, MeetingSummary } from '../api/types'
+import type { ActivityItem, DashboardSummary, MeetingSummary, TeamMember } from '../api/types'
+import { Dialog } from '../components/ui/Overlay'
 import { useAuth } from '../auth/AuthContext'
 import { Card, CardHeader, StatCard } from '../components/ui/Card'
 import { AvatarStack } from '../components/ui/Avatar'
@@ -77,21 +78,19 @@ export function DashboardPage() {
           </p>
         </div>
         {/* Only links the user may open: a role without these permissions would land on Access denied. */}
-        <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:justify-end">
+        {/* No "Schedule" button here, on any screen: the header's "Schedule meeting" (on phones the labelled "+ Schedule") is the
+            one way to schedule. GoodDay #14223 (16 Nov: "schedule meeting is visible 2 times in the mobile") - the phone-only copy
+            that used to sit here was removed. On phones an odd last button takes the full row instead of leaving a gap. */}
+        <div className="grid grid-cols-2 gap-2 max-sm:[&>:last-child:nth-child(odd)]:col-span-2 sm:flex sm:flex-wrap sm:justify-end">
           {can('meetings.create') && (
             <Button onClick={() => setQuick('new')} leftIcon={<Video className="size-4" />} data-testid="new-meeting">
-              New meeting
+              Instant meeting
             </Button>
           )}
           {(can('meetings.view.own') || can('meetings.view.all')) && (
             <Button variant="secondary" onClick={() => setQuick('join')} leftIcon={<LogIn className="size-4" />} data-testid="join-meeting">
               Join meeting
             </Button>
-          )}
-          {can('meetings.create') && (
-            <ButtonLink to="/schedule" variant="secondary" leftIcon={<CalendarPlus className="size-4" />}>
-              Schedule
-            </ButtonLink>
           )}
           {can('calendar.view') && (
             <ButtonLink to="/calendar" variant="secondary" leftIcon={<CalendarDays className="size-4" />}>
@@ -146,13 +145,60 @@ const stagger = {
   item: { initial: { opacity: 0, y: 12 }, animate: { opacity: 1, y: 0, transition: { duration: 0.4, ease: [0.22, 1, 0.36, 1] as [number, number, number, number] } } },
 }
 
+/** "My Team": the people counted on the tile - read-only (name, code, designation, department). */
+function TeamDialog({ open, onClose, scope }: { open: boolean; onClose: () => void; scope: string | null }) {
+  const [rows, setRows] = useState<TeamMember[] | null>(null)
+  const [error, setError] = useState(false)
+  useEffect(() => {
+    if (!open || !dashboardApi.getTeam) return
+    let alive = true
+    setError(false)
+    dashboardApi.getTeam().then((r) => alive && setRows(r)).catch(() => alive && setError(true))
+    return () => {
+      alive = false
+    }
+  }, [open])
+  return (
+    <Dialog open={open} onClose={onClose} title={scope ? `My team · ${scope}` : 'My team'} size="md">
+      {error ? (
+        <p className="text-[13.5px] text-danger">The team list could not be loaded. Please try again.</p>
+      ) : !rows ? (
+        <div className="flex flex-col gap-2">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-11 w-full" />)}</div>
+      ) : rows.length === 0 ? (
+        <p className="text-[13.5px] text-ink-secondary">No team members found.</p>
+      ) : (
+        <ul className="-mx-1 flex max-h-[60vh] flex-col divide-y divide-line overflow-y-auto" data-testid="team-list">
+          {rows.map((m) => (
+            <li key={m.employeeCode} className="flex items-center justify-between gap-3 px-1 py-2.5">
+              <div className="min-w-0">
+                <p className="truncate text-[14px] font-semibold text-ink">{m.name}{m.isMe && <span className="font-normal text-ink-muted"> (you)</span>}</p>
+                <p className="truncate text-[12.5px] text-ink-secondary">{m.designation} · {m.department} · {m.employeeCode}</p>
+              </div>
+              <span className="flex shrink-0 gap-1.5">
+                {m.isHead && <Badge tone="brand">Head</Badge>}
+                {m.reportsToMe && <Badge tone="neutral">Reports to you</Badge>}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Dialog>
+  )
+}
+
 function DashboardContent({ data, fmt, reloading, onReload }: { data: DashboardSummary; fmt: Fmt; reloading: boolean; onReload: () => void }) {
   const { can } = useAuth()
   const k = data.kpis
-  const kpis: { label: string; value: number; icon: ReactNode; accent: Parameters<typeof StatCard>[0]['accent']; footnote: string; to?: string }[] = [
-    { label: 'Total Employees', value: k.totalEmployees, icon: <Users className="size-[18px]" />, accent: 'navy', footnote: 'Active employees', to: can('employees.manage') ? '/employees' : undefined },
-    { label: "Today's Meetings", value: k.todaysMeetings, icon: <CalendarCheck className="size-[18px]" />, accent: 'brand', footnote: 'Scheduled today', to: can('meetings.view.own') ? '/meetings' : undefined },
-    { label: 'Upcoming Meetings', value: k.upcomingMeetings, icon: <CalendarClock className="size-[18px]" />, accent: 'cyan', footnote: 'Next 7 days', to: can('calendar.view') ? '/calendar' : undefined },
+  // 17 Nov 2026: only people who manage employees see the company total (and open the Employees page); everyone else sees
+  // their team - own department, departments they head, people reporting to them - and can open the list.
+  const allEmployees = can('employees.manage')
+  const [teamOpen, setTeamOpen] = useState(false)
+  const kpis: { label: string; value: number; icon: ReactNode; accent: Parameters<typeof StatCard>[0]['accent']; footnote: string; to?: string; onClick?: () => void }[] = [
+    allEmployees
+      ? { label: 'Total Employees', value: k.totalEmployees, icon: <Users className="size-[18px]" />, accent: 'navy', footnote: 'Active employees', to: '/employees' }
+      : { label: 'My Team', value: k.totalEmployees, icon: <Users className="size-[18px]" />, accent: 'navy', footnote: k.employeesScope ? `${k.employeesScope} department` : 'Active employees', onClick: () => setTeamOpen(true) },
+    { label: "Today's Meetings", value: k.todaysMeetings, icon: <CalendarCheck className="size-[18px]" />, accent: 'brand', footnote: 'Scheduled today', to: can('meetings.view.own') ? '/meetings?tab=today' : undefined },
+    { label: 'Upcoming Meetings', value: k.upcomingMeetings, icon: <CalendarClock className="size-[18px]" />, accent: 'cyan', footnote: 'Next 7 days', to: can('meetings.view.own') ? '/meetings?tab=upcoming' : undefined },
     { label: 'Internal Meetings', value: k.internalMeetings, icon: <Video className="size-[18px]" />, accent: 'brand', footnote: 'This month', to: can('meetings.view.own') ? '/internal' : undefined },
     { label: 'Customer Meetings', value: k.customerMeetings, icon: <Handshake className="size-[18px]" />, accent: 'success', footnote: 'This month', to: can('customer.meetings.view') ? '/customer-meetings' : undefined },
     { label: 'Completed Meetings', value: k.completedMeetings, icon: <CircleCheck className="size-[18px]" />, accent: 'success', footnote: 'This month', to: can('reports.view') ? '/reports' : can('meetings.view.own') ? '/meetings' : undefined },
@@ -162,6 +208,7 @@ function DashboardContent({ data, fmt, reloading, onReload }: { data: DashboardS
 
   return (
     <motion.div variants={stagger.container} initial="initial" animate="animate" className="flex flex-col gap-5">
+      {!allEmployees && <TeamDialog open={teamOpen} onClose={() => setTeamOpen(false)} scope={k.employeesScope ?? null} />}
       <motion.div variants={stagger.container} className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
         {kpis.map((kpi) => (
           <motion.div key={kpi.label} variants={stagger.item}>
@@ -229,6 +276,10 @@ function NextMeetingCard({ meeting, fmt }: { meeting: MeetingSummary | null; fmt
     )
   const start = new Date(meeting.startUtc).getTime()
   const mins = Math.max(0, Math.round((start - now) / 60_000))
+  // 30 Nov 2026: once the start time has passed, say so ("Started 12 min ago") instead of a stuck "Starts in 0 min".
+  const started = start <= now
+  const minsAgo = Math.max(0, Math.floor((now - start) / 60_000))
+  const opensLater = meeting.joinOpensUtc ? new Date(meeting.joinOpensUtc).getTime() > now : !started
   // The API decides (participant + room open); the demo adapter has no flag and keeps the old 10-minute rule.
   const canJoin = meeting.joinable ?? (start - now <= JOIN_WINDOW_MS && new Date(meeting.endUtc).getTime() > now)
   const cat = categoryMeta[meeting.category]
@@ -250,16 +301,27 @@ function NextMeetingCard({ meeting, fmt }: { meeting: MeetingSummary | null; fmt
       </p>
       <p className="relative mt-1 text-[13px] text-white/75">Organiser: {meeting.organiser}</p>
       <div className="relative mt-auto flex items-end justify-between gap-3 pt-5">
-        <div>
-          <p className="text-[12px] text-white/60">Starts in</p>
+        <div data-testid="next-meeting-when">
+          <p className="text-[12px] text-white/60">{started ? (meeting.status === 'LIVE' ? 'In progress · started' : 'Started') : 'Starts in'}</p>
           <p className="text-[26px] leading-8 font-bold tabular-nums">
-            {mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins} min`}
+            {started
+              ? minsAgo < 1 ? 'just now' : `${minsAgo >= 60 ? `${Math.floor(minsAgo / 60)}h ${minsAgo % 60}m` : `${minsAgo} min`} ago`
+              : mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins} min`}
           </p>
         </div>
         {canJoin ? (
           <ButtonLink to={`/meetings/${meeting.id}/room`} className="!bg-white !text-navy-900 hover:!bg-cyan-50" rightIcon={<ArrowRight className="size-4" />}>
             Join now
           </ButtonLink>
+        ) : meeting.mine === false || !opensLater ? (
+          // Not a participant (a meeting an admin only sees), or the join time has passed but joining is not possible here:
+          // never a "Join opens at <past time>".
+          <span className="flex flex-col items-end gap-1.5 text-right" data-testid="next-meeting-details">
+            {meeting.mine === false && <span className="text-[12px] text-white/60">You are not a participant</span>}
+            <ButtonLink to={`/meetings/${meeting.id}`} size="sm" className="!bg-white/15 !text-white ring-1 ring-white/25 hover:!bg-white/25" rightIcon={<ArrowRight className="size-4" />}>
+              View details
+            </ButtonLink>
+          </span>
         ) : (
           <span className="text-right text-[12px] text-white/60">
             Join opens

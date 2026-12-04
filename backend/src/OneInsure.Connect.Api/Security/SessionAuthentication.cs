@@ -53,10 +53,10 @@ public static class Cookies
 /// </summary>
 public sealed class SessionAuthenticationHandler(
     IOptionsMonitor<AuthenticationSchemeOptions> options, ILoggerFactory logger, UrlEncoder encoder,
-    Db db, IClock clock, IOptions<SecurityOptions> security)
+    Db db, IClock clock, IOptions<SecurityOptions> security, DailyLogoutService daily)
     : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
 {
-    sealed record Row(Guid SessionId, long UserId, DateTime ExpiresUtc, DateTime AbsoluteExpiryUtc, DateTime LastSeenUtc, bool MustChangePassword, string? Permissions);
+    sealed record Row(Guid SessionId, long UserId, DateTime CreatedUtc, DateTime ExpiresUtc, DateTime AbsoluteExpiryUtc, DateTime LastSeenUtc, bool MustChangePassword, string? Permissions);
 
     protected override async Task<AuthenticateResult> HandleAuthenticateAsync()
     {
@@ -66,21 +66,51 @@ public sealed class SessionAuthenticationHandler(
         var now = clock.UtcNow;
         using var c = await db.OpenAsync(Context.RequestAborted);
         var row = await c.QuerySingleOrDefaultAsync<Row>("""
-            SELECT s.SessionId, s.UserId, s.ExpiresUtc, s.AbsoluteExpiryUtc, s.LastSeenUtc, u.MustChangePassword,
-                   (SELECT STRING_AGG(p.Code, ',') FROM (SELECT DISTINCT p.Code FROM auth.UserRoles ur
-                        JOIN auth.RolePermissions rp ON rp.RoleId = ur.RoleId
-                        JOIN auth.Permissions p ON p.PermissionId = rp.PermissionId WHERE ur.UserId = u.UserId) p) AS Permissions
+            SELECT s.SessionId, s.UserId, s.CreatedUtc, s.ExpiresUtc, s.AbsoluteExpiryUtc, s.LastSeenUtc, u.MustChangePassword,
+                   (SELECT STRING_AGG(p.Code, ',') FROM auth.EffectivePermissions(u.UserId) p) AS Permissions
             FROM auth.UserSessions s JOIN auth.Users u ON u.UserId = s.UserId
             WHERE s.TokenHash = @hash AND s.RevokedUtc IS NULL AND s.ExpiresUtc > @now AND s.AbsoluteExpiryUtc > @now
               AND u.IsActive = 1 AND u.IsLocked = 0
             """, new { hash = Tokens.Hash(token), now });
         if (row is null)
-            return AuthenticateResult.Fail("Session invalid or expired.");
-
-        // Slide the idle window at most once a minute to keep writes low.
-        if (now - row.LastSeenUtc > TimeSpan.FromMinutes(1))
         {
-            var idle = now.AddMinutes(security.Value.SessionIdleMinutes);
+            // 25 Nov 2026: tell the portal when the session ended because it was not used for InactivityDays days, so the
+            // sign-in page can say so. The session is marked ended (reason INACTIVITY). The cookie is NOT removed here: every
+            // request still carrying it (several run in parallel) gets the same answer; the portal signs out (clearing it)
+            // once it has shown the message. The token itself is useless: the session is ended on the server.
+            if (security.Value.InactivityDays > 0)
+            {
+                var ended = await c.ExecuteAsync("""
+                    UPDATE auth.UserSessions SET RevokedUtc = @now, RevokedReason = 'INACTIVITY'
+                    WHERE TokenHash = @hash AND RevokedUtc IS NULL AND ExpiresUtc <= @now AND AbsoluteExpiryUtc > @now
+                    """, new { hash = Tokens.Hash(token), now });
+                var inactive = ended > 0 || await c.ExecuteScalarAsync<int>(
+                    "SELECT COUNT(*) FROM auth.UserSessions WHERE TokenHash = @hash AND RevokedReason = 'INACTIVITY'", new { hash = Tokens.Hash(token) }) > 0;
+                if (inactive)
+                {
+                    Context.Items[InactiveKey] = true;
+                    return AuthenticateResult.Fail("Session ended after a period of inactivity.");
+                }
+            }
+            return AuthenticateResult.Fail("Session invalid or expired.");
+        }
+        // Daily security reset (e.g. 23:30 IST): a session from before the latest cutoff ends at the cutoff itself, not only when
+        // the background sweep marks it revoked a few seconds later.
+        if (daily.EffectiveCutoffUtc(row.UserId, now) is { } cutoff && row.CreatedUtc < cutoff)
+            return AuthenticateResult.Fail("Session ended by the daily logout.");
+
+        // Inactivity policy: every request updates "last seen" (at most once a minute); only real activity (POST /auth/activity)
+        // moves the inactivity deadline, so background polling cannot keep an unused session alive.
+        if (security.Value.InactivityDays > 0)
+        {
+            if (now - row.LastSeenUtc > TimeSpan.FromMinutes(1))
+                await c.ExecuteAsync("UPDATE auth.UserSessions SET LastSeenUtc = @now WHERE SessionId = @id", new { now, id = row.SessionId });
+        }
+        // Slide the idle window at most once a minute to keep writes low.
+        else if (now - row.LastSeenUtc > TimeSpan.FromMinutes(1))
+        {
+            // SessionIdleMinutes = 0: no idle timeout - the session simply lasts until its absolute expiry (the daily logout).
+            var idle = security.Value.SessionIdleMinutes > 0 ? now.AddMinutes(security.Value.SessionIdleMinutes) : row.AbsoluteExpiryUtc;
             await c.ExecuteAsync("UPDATE auth.UserSessions SET LastSeenUtc = @now, ExpiresUtc = @exp WHERE SessionId = @id",
                 new { now, exp = idle < row.AbsoluteExpiryUtc ? idle : row.AbsoluteExpiryUtc, id = row.SessionId });
         }
@@ -96,8 +126,13 @@ public sealed class SessionAuthenticationHandler(
         return AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(new ClaimsIdentity(claims, SessionClaims.Scheme)), SessionClaims.Scheme));
     }
 
+    internal const string InactiveKey = "oic:session-inactive";
+
     protected override Task HandleChallengeAsync(AuthenticationProperties properties) =>
-        Problems.WriteAsync(Context, 401, "UNAUTHORIZED", "Please sign in.");
+        Context.Items.ContainsKey(InactiveKey)
+            ? Problems.WriteAsync(Context, 401, "SESSION_INACTIVE",
+                $"Your session has expired due to {security.Value.InactivityDays} days of inactivity. Please log in again.")
+            : Problems.WriteAsync(Context, 401, "UNAUTHORIZED", "Please sign in.");
 
     protected override Task HandleForbiddenAsync(AuthenticationProperties properties) =>
         Problems.WriteAsync(Context, 403, "FORBIDDEN", "You do not have permission for this action.");

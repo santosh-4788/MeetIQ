@@ -51,7 +51,9 @@ export async function http<T>(path: string, init: { method?: string; body?: unkn
   const code = (data?.code as ApiErrorCode | undefined) ?? statusToCode(res.status)
   // The server ended the session (idle/absolute expiry, revoked elsewhere, account disabled): let the app sign out
   // instead of showing every page as broken. /auth/me answers 401 for anonymous visitors, which is not an expiry.
-  if (res.status === 401 && code === 'UNAUTHORIZED' && path !== '/auth/me') window.dispatchEvent(new Event(SESSION_ENDED))
+  // 25 Nov 2026: SESSION_INACTIVE = ended after 10 days without activity; reported even on /auth/me (opening the portal).
+  if (res.status === 401 && ((code === 'UNAUTHORIZED' && path !== '/auth/me') || (code as string) === 'SESSION_INACTIVE'))
+    window.dispatchEvent(new CustomEvent(SESSION_ENDED, { detail: code }))
   throw new ApiError(res.status, code, data?.detail ?? data?.title ?? 'The request could not be completed.', data ?? {})
 }
 

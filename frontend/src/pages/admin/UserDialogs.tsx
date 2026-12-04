@@ -1,6 +1,9 @@
 ﻿import { useEffect, useState, type FormEvent } from 'react'
-import { CircleAlert, Mail, UserRound } from 'lucide-react'
-import { adminApi, type AdminUser, type CreatedUser, type Role } from '../../api/admin'
+import { CircleAlert, ListTodo, Mail, MessagesSquare, Phone, UserPlus, UserRound, Video } from 'lucide-react'
+import { adminApi, type AdminUser, type CreatedUser, type Role, ALL_ACCESS, type AccessModule } from '../../api/admin'
+import { employeesApi } from '../../api/employees'
+import { orgApi } from '../../api/org'
+import { EmployeeFormDrawer } from '../employees/EmployeeForm'
 import { fieldErrors } from '../../api/types'
 import { useAuth } from '../../auth/AuthContext'
 import { EmployeePicker, type PickedEmployee } from '../../components/EmployeePicker'
@@ -81,12 +84,107 @@ export function RolePicker({ value, onChange, error, disabled }: { value: string
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
 
 /**
+ * "Add new employee" next to an employee picker: opens the normal employee form (same validation and audit as Employee
+ * Management), optionally with the account's e-mail prefilled, and hands the saved employee back to be picked. Without this,
+ * an account for someone not yet in the employee master could only be created "e-mail only" - and such accounts cannot
+ * schedule meetings or have a calendar. Needs employees.manage (Admin, HR); hidden otherwise.
+ */
+function AddEmployee({ email, onAdded }: { email?: string; onAdded: (e: PickedEmployee) => void }) {
+  const { can } = useAuth()
+  const [open, setOpen] = useState(false)
+  const masters = useLoader(
+    async () => {
+      if (!open) return null
+      const [departments, designations, branches] = await Promise.all([orgApi.list('departments', true), orgApi.list('designations', true), orgApi.list('branches', true)])
+      return { departments, designations, branches }
+    },
+    [open],
+    'Unable to load departments, designations and branches.',
+  )
+  if (!can('employees.manage')) return null
+  return (
+    <>
+      <button type="button" onClick={() => setOpen(true)} className="inline-flex items-center gap-1 self-end text-[12.5px] font-semibold text-brand-700 hover:underline" data-testid="add-new-employee">
+        <UserPlus className="size-3.5" aria-hidden /> Add new employee
+      </button>
+      <EmployeeFormDrawer
+        employee={open ? 'new' : null}
+        masters={masters.data ?? null}
+        defaults={email ? { officialEmail: email } : undefined}
+        onClose={async (savedId) => {
+          setOpen(false)
+          if (!savedId) return
+          try {
+            const d = await employeesApi.get(savedId)
+            onAdded({ id: savedId, displayName: d.employee.displayName ?? d.employee.firstName, employeeCode: d.employee.employeeCode })
+          } catch {
+            onAdded({ id: savedId, displayName: 'New employee' })
+          }
+        }}
+      />
+    </>
+  )
+}
+
+/**
  * Creates a sign-in account (POST /admin/users) and shows the one-time password once.
  * With `employee` the account is linked to that employee (Employee Management); otherwise the
  * administrator picks an employee or enters an e-mail address.
  */
+const MODULES: { key: AccessModule; label: string; hint: string; icon: typeof Video }[] = [
+  { key: 'MEETINGS', label: 'Meetings', hint: 'Dashboard, meetings, calendar, recordings, reports', icon: Video },
+  { key: 'CHAT', label: 'Chat', hint: 'Direct and group chats, files', icon: MessagesSquare },
+  { key: 'CALLS', label: 'Audio calls', hint: 'Make and receive calls in Chat', icon: Phone },
+  { key: 'TASKS', label: 'Notes & tasks', hint: 'Notes, tasks, reminders, My Day', icon: ListTodo },
+]
+
+/** Which modules this user may use. Audio calls and Notes & tasks need Chat. */
+export function AccessPicker({ value, onChange, disabled }: { value: AccessModule[]; onChange: (v: AccessModule[]) => void; disabled?: boolean }) {
+  const toggle = (k: AccessModule) => {
+    let next = value.includes(k) ? value.filter((x) => x !== k) : [...value, k]
+    if (k === 'CHAT' && !next.includes('CHAT')) next = next.filter((x) => x !== 'CALLS' && x !== 'TASKS')
+    onChange(ALL_ACCESS.filter((x) => next.includes(x)))
+  }
+  return (
+    <fieldset className="flex flex-col gap-2" data-testid="access-picker">
+      <legend className="mb-1 text-[13px] font-semibold text-ink">Access</legend>
+      <div className="grid gap-2 sm:grid-cols-2">
+        {MODULES.map((m) => {
+          const on = value.includes(m.key)
+          const needsChat = (m.key === 'CALLS' || m.key === 'TASKS') && !value.includes('CHAT')
+          const Icon = m.icon
+          return (
+            <label
+              key={m.key}
+              className={cn(
+                'flex cursor-pointer items-start gap-2.5 rounded-md border px-3 py-2.5 transition-colors',
+                on ? 'border-brand-500 bg-brand-50' : 'border-line bg-surface hover:bg-surface-muted',
+                (disabled || needsChat) && 'cursor-not-allowed opacity-55',
+              )}
+            >
+              <input type="checkbox" className="mt-0.5 size-4 accent-[var(--color-brand-500)]" checked={on} disabled={disabled || needsChat} onChange={() => toggle(m.key)} data-testid={'access-' + m.key.toLowerCase()} />
+              <Icon className={cn('mt-0.5 size-4 shrink-0', on ? 'text-brand-600' : 'text-ink-muted')} aria-hidden />
+              <span className="min-w-0">
+                <span className="block text-[13.5px] font-semibold text-ink">{m.label}</span>
+                <span className="block text-[12px] text-ink-secondary">{needsChat ? 'Needs Chat' : m.hint}</span>
+              </span>
+            </label>
+          )
+        })}
+      </div>
+      <p className="text-[12px] text-ink-secondary">The user only sees what is ticked: menu, pages and the Android app. Roles still decide what they can do inside each module.</p>
+    </fieldset>
+  )
+}
+
+export function accessLabel(access: AccessModule[] | undefined) {
+  const a = access ?? ALL_ACCESS
+  return a.length === 4 ? 'All' : a.length === 0 ? 'None' : MODULES.filter((m) => a.includes(m.key)).map((m) => m.label).join(', ')
+}
+
 export function CreateUserDialog({ open, onClose, employee }: { open: boolean; onClose: (created: boolean) => void; employee?: PickedEmployee }) {
   const [mode, setMode] = useState<'employee' | 'email'>('employee')
+  const [access, setAccess] = useState<AccessModule[]>(ALL_ACCESS)
   const [picked, setPicked] = useState<PickedEmployee | null>(null)
   const [email, setEmail] = useState('')
   const [roles, setRoles] = useState<string[]>(['Employee'])
@@ -103,6 +201,7 @@ export function CreateUserDialog({ open, onClose, employee }: { open: boolean; o
     setPicked(null)
     setEmail('')
     setRoles(['Employee'])
+    setAccess(ALL_ACCESS)
     setErrors({})
     setError(null)
     onClose(done)
@@ -110,6 +209,8 @@ export function CreateUserDialog({ open, onClose, employee }: { open: boolean; o
 
   async function submit(e: FormEvent) {
     e.preventDefault()
+    // React submit events bubble through portals: the inline "Add new employee" form is not this form.
+    if (e.target !== e.currentTarget) return
     const target = employee ?? (mode === 'employee' ? picked : null)
     const v: Record<string, string> = {}
     if (!employee && mode === 'employee' && !picked) v.employeeId = 'Choose an employee.'
@@ -120,7 +221,8 @@ export function CreateUserDialog({ open, onClose, employee }: { open: boolean; o
     setBusy(true)
     setError(null)
     try {
-      setCreated(await adminApi.createUser(target ? { employeeId: target.id, roles } : { email: email.trim(), roles }))
+      const a = access.length === 4 ? undefined : access
+      setCreated(await adminApi.createUser(target ? { employeeId: target.id, roles, access: a } : { email: email.trim(), roles, access: a }))
     } catch (err) {
       const fe = fieldErrors(err)
       setErrors(fe)
@@ -182,27 +284,85 @@ export function CreateUserDialog({ open, onClose, employee }: { open: boolean; o
                 ))}
               </div>
               {mode === 'employee' ? (
-                <EmployeePicker label="Employee" value={picked} onChange={(p) => (setPicked(p), setErrors({}))} error={errors.employeeId} hint="The account uses the employee's official e-mail." />
+                <div className="flex flex-col gap-1.5">
+                  <EmployeePicker label="Employee" value={picked} onChange={(p) => (setPicked(p), setErrors({}))} error={errors.employeeId}
+                    hint="The account uses the employee's official e-mail. Not in the list yet? Add the employee first." />
+                  <AddEmployee onAdded={(p) => (setPicked(p), setErrors({}))} />
+                </div>
               ) : (
-                <TextField
-                  label="E-mail address"
-                  type="email"
-                  autoComplete="off"
-                  value={email}
-                  onChange={(e) => (setEmail(e.target.value), setErrors({}))}
-                  error={errors.email}
-                  placeholder="name@oneinsure.com"
-                  hint="For service or external accounts that are not in the employee master."
-                />
+                <>
+                  <TextField
+                    label="E-mail address"
+                    type="email"
+                    autoComplete="off"
+                    value={email}
+                    onChange={(e) => (setEmail(e.target.value), setErrors({}))}
+                    error={errors.email}
+                    placeholder="name@oneinsure.com"
+                    hint="For service or external accounts that are not in the employee master. If an employee with this official e-mail exists, the account is linked to them automatically."
+                  />
+                  <div data-testid="email-only-warning">
+                    <Alert tone="warning">
+                      An e-mail-only account cannot schedule meetings, use the calendar or appear in availability. For a member of staff, choose <strong>Employee</strong> (use “Add new employee” if they are not in the list yet).
+                    </Alert>
+                  </div>
+                </>
               )}
             </>
           )}
           {employee && errors.employeeId && <Alert tone="danger">{errors.employeeId}</Alert>}
           {employee && errors.email && <Alert tone="danger">{errors.email}</Alert>}
           <RolePicker value={roles} onChange={(r) => (setRoles(r), setErrors((x) => ({ ...x, roles: '' })))} error={errors.roles || undefined} />
+          <AccessPicker value={access} onChange={setAccess} />
+          {errors.access && <Alert tone="danger">{errors.access}</Alert>}
           <p className="text-[12.5px] text-ink-secondary">A one-time password is generated. The user must change it at first sign-in.</p>
         </form>
       )}
+    </Dialog>
+  )
+}
+
+/** Per-user module access (PUT /admin/users/{id}/access). Takes effect on the user's next click; no sign-out needed. */
+export function EditAccessDialog({ user, onClose }: { user: AdminUser | null; onClose: (saved: boolean) => void }) {
+  const [access, setAccess] = useState<AccessModule[]>(ALL_ACCESS)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    if (user) {
+      setAccess(user.access ?? ALL_ACCESS)
+      setError(null)
+    }
+  }, [user])
+  async function save() {
+    if (!user) return
+    setBusy(true)
+    setError(null)
+    try {
+      await adminApi.setAccess(user.id, access)
+      onClose(true)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'The access could not be saved.')
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <Dialog
+      open={!!user}
+      onClose={() => onClose(false)}
+      title="Edit access"
+      description={user ? `${user.displayName} · ${user.email}` : undefined}
+      dismissible={!busy}
+      footer={
+        <>
+          <Button variant="secondary" onClick={() => onClose(false)} disabled={busy}>Cancel</Button>
+          <Button onClick={() => void save()} loading={busy} data-testid="access-save">Save access</Button>
+        </>
+      }
+    >
+      {error && <Alert tone="danger" className="mb-4">{error}</Alert>}
+      <AccessPicker value={access} onChange={setAccess} />
+      {access.length === 0 && <p className="mt-3 text-[12.5px] text-warning-ink">With nothing ticked the user can only open Settings and Notifications.</p>}
     </Dialog>
   )
 }
@@ -328,14 +488,17 @@ export function LinkEmployeeDialog({ user, onClose }: { user: AdminUser | null; 
             <p className="font-semibold text-warning-ink">Not linked: this account cannot schedule meetings or use the calendar.</p>
           )}
         </div>
-        <EmployeePicker
-          label={linked ? 'New employee' : 'Employee'}
-          value={picked}
-          onChange={(p) => (setPicked(p), setFieldError(undefined))}
-          excludeIds={user?.employeeId ? [user.employeeId] : []}
-          error={fieldError}
-          hint="An employee can be linked to one account only. Its employee code becomes this account's sign-in code."
-        />
+        <div className="flex flex-col gap-1.5">
+          <EmployeePicker
+            label={linked ? 'New employee' : 'Employee'}
+            value={picked}
+            onChange={(p) => (setPicked(p), setFieldError(undefined))}
+            excludeIds={user?.employeeId ? [user.employeeId] : []}
+            error={fieldError}
+            hint="An employee can be linked to one account only. Its employee code becomes this account's sign-in code. Not in the list yet? Add the employee."
+          />
+          <AddEmployee email={user?.email} onAdded={(p) => (setPicked(p), setFieldError(undefined))} />
+        </div>
       </div>
     </Dialog>
   )

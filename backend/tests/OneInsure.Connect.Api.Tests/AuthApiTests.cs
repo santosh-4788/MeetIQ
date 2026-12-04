@@ -35,7 +35,14 @@ public sealed class AuthApiTests(ApiFixture fx)
         var setCookie = string.Join("\n", r.Headers.GetValues("Set-Cookie"));
         Assert.Matches(new Regex("oic_session=[^;]+;.*httponly", RegexOptions.IgnoreCase), setCookie);
         Assert.Matches(new Regex("oic_session=[^;]+;.*samesite=strict", RegexOptions.IgnoreCase), setCookie);
-        Assert.DoesNotContain("expires", setCookie.Split('\n').First(l => l.StartsWith("oic_session")), StringComparison.OrdinalIgnoreCase); // not "remember me"
+        // 23 Nov 2026: even without "remember me" the sign-in survives closing the browser, but only until the next daily
+        // logout (23:30 IST), so the cookie expires within the next 24 hours.
+        var sessionLine = setCookie.Split('\n').First(l => l.StartsWith("oic_session"));
+        var expires = Regex.Match(sessionLine, "expires=([^;]+)", RegexOptions.IgnoreCase);
+        Assert.True(expires.Success, "session cookie must be persistent");
+        var until = DateTimeOffset.Parse(expires.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+        // 25 Nov 2026: kept while in use (10-day inactivity rule, server-side); the cookie may live up to SessionMaxDays.
+        Assert.InRange(until, DateTimeOffset.UtcNow.AddDays(9), DateTimeOffset.UtcNow.AddDays(366));
 
         var me = await Json(await c.Http.GetAsync("/api/v1/auth/me"));
         var perms = me.GetProperty("permissions").EnumerateArray().Select(p => p.GetString()).ToList();

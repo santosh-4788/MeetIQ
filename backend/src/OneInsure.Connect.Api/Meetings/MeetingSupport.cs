@@ -21,15 +21,25 @@ public sealed class MeetingOptions
     /// <summary>How long after the scheduled end the room can still be joined (meetings that overrun, reconnecting participants).</summary>
     public int JoinLateMinutes { get; set; } = 60;
     /// <summary>Anonymous GET /join/{token} and POST /join/{token}/enter requests per client IP per minute.</summary>
-    public int JoinPermitPerMinute { get; set; } = 30;
-    /// <summary>Anonymous waiting-room polls, leave and guest chat requests per client IP per minute (a guest polls every 3 s).</summary>
-    public int WaitingRoomPermitPerMinute { get; set; } = 180;
+    // Raised from 30 on 1 Dec 2026: a large meeting may have hundreds of people behind one office internet address.
+    public int JoinPermitPerMinute { get; set; } = 600;
+    /// <summary>Anonymous waiting-room polls, leave and guest chat requests per client IP per minute (a guest polls every 3 s).
+    /// Raised from 180 on 1 Dec 2026 (about 300 people waiting/chatting behind one office address).</summary>
+    public int WaitingRoomPermitPerMinute { get; set; } = 6000;
     /// <summary>Invitation links expire this many days after the meeting's scheduled end.</summary>
     public int InvitationGraceDays { get; set; } = 1;
     /// <summary>Length of an instant meeting when the host does not choose one (it can be ended earlier, and joined until the end + JoinLateMinutes).</summary>
     public int InstantDefaultMinutes { get; set; } = 60;
-    /// <summary>How many people (guests and non-invited colleagues) may ask to join one meeting through its shared link.</summary>
-    public int MaxLinkJoiners { get; set; } = 50;
+    /// <summary>How many people (guests and non-invited colleagues) may ask to join one meeting through its shared link.
+    /// 0 = no limit (as many as the video server can carry). Raised from 50 to 500 on 1 Dec 2026 (large meetings).</summary>
+    public int MaxLinkJoiners { get; set; } = 500;
+    /// <summary>A LIVE meeting is ended automatically (like "End for all") this many minutes after its scheduled end unless
+    /// a host extends it; everyone sees a countdown from the scheduled end. 0 = never end automatically.</summary>
+    public int AutoEndGraceMinutes { get; set; } = 5;
+    /// <summary>How often the automatic-end sweep runs.</summary>
+    public int AutoEndPollSeconds { get; set; } = 30;
+    /// <summary>The longest single extension a host can add from the room.</summary>
+    public int MaxExtendMinutes { get; set; } = 60;
 }
 
 public sealed class ReminderOptions
@@ -215,7 +225,7 @@ public sealed class MeetingMessaging(IOptions<PublicEndpointOptions> pub, IOptio
                     """, new { now, p = r.ParticipantId, reason = kind == MessageKind.Rescheduled ? "Re-issued after reschedule" : kind == MessageKind.Removed ? "Participant removed" : kind == MessageKind.Cancelled ? "Meeting cancelled" : "Re-issued" }, tx);
                 if (kind is MessageKind.Invited or MessageKind.Rescheduled && r.Email is not null)
                 {
-                    var token = Tokens.New();
+                    var token = Tokens.NewLinkToken();
                     await c.ExecuteAsync("""
                         INSERT mtg.MeetingInvitations (MeetingId, ParticipantId, TokenHash, CreatedUtc, ExpiresUtc) VALUES (@meetingId, @p, @hash, @now, @exp)
                         """, new { meetingId = m.MeetingId, p = r.ParticipantId, hash = Tokens.Hash(token), now, exp = m.EndUtc.AddDays(meetingOptions.Value.InvitationGraceDays) }, tx);
@@ -277,7 +287,8 @@ public sealed class MeetingMessaging(IOptions<PublicEndpointOptions> pub, IOptio
                 var due = DateTime.SpecifyKind(m.StartUtc, DateTimeKind.Utc).AddMinutes(-offset);
                 if (due <= now) continue;
                 if (r.UserId is not null) rows.Add(new { m.MeetingId, r.ParticipantId, offset, channel = "IN_APP", due, m.ScheduleVersion });
-                if (r.Email is not null) rows.Add(new { m.MeetingId, r.ParticipantId, offset, channel = "EMAIL", due, m.ScheduleVersion });
+                if (r.Email is not null && emailOptions.Value.ReminderEmailAllowed(offset)) // e-mail only 15 min before (22 Nov 2026)
+                    rows.Add(new { m.MeetingId, r.ParticipantId, offset, channel = "EMAIL", due, m.ScheduleVersion });
             }
         if (rows.Count == 0) return 0;
         return await c.ExecuteAsync("""

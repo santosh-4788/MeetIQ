@@ -37,13 +37,17 @@ export type RoomMeetingInfo = {
   kind?: MeetingKind
   audioOnly?: boolean
   locked?: boolean
+  /** When the server ends the call by itself unless a host extends it (scheduled end + grace); null = never. */
+  autoEndUtc?: string | null
 }
+
+export type EndTimes = { endUtc: string; autoEndUtc: string | null }
 
 export type JoinResponse = { connection: RoomConnection; meeting: RoomMeetingInfo }
 
 export type ChatItem = { identity: string | null; name: string; body: string; sentUtc: string; isSystem: boolean }
 
-export type WaitingEntry = { id: string; participantId: string; type: ParticipantType; name: string; enteredUtc: string; viaLink?: boolean }
+export type WaitingEntry = { id: string; participantId: string; type: ParticipantType; name: string; enteredUtc: string; viaLink?: boolean; rejoin?: boolean }
 
 export type MuteSource = 'MICROPHONE' | 'CAMERA' | 'SCREEN_SHARE'
 
@@ -70,11 +74,18 @@ export const roomApi = {
   remove: (id: string, identity: string, block = false) =>
     http<void>(`${one(id)}/room/participants/${encodeURIComponent(identity)}/remove`, { method: 'POST', body: { block } }),
   end: (id: string) => http<void>(`${one(id)}/room/end`, { method: 'POST' }),
+  /** Host/co-host: push the scheduled end (and the automatic end) back by `minutes`. */
+  extend: (id: string, minutes: number) => http<EndTimes>(`${one(id)}/room/extend`, { method: 'POST', body: { minutes } }),
   /** Only the host (not a co-host) may call this. The previous host becomes a plain attendee at once. */
   transferHost: (id: string, identity: string) => http<void>(`${one(id)}/room/host-transfer/${encodeURIComponent(identity)}`, { method: 'POST' }),
   /** Keeps out anyone who hasn't already attended once; never locks out the host or people already in the room. */
   setLocked: (id: string, locked: boolean) => http<{ locked: boolean }>(`${one(id)}/room/lock`, { method: 'POST', body: { locked } }),
+  /** Android app: a screen-only connection for presenting the phone screen (see ScreenCompanion on the server). */
+  screenCompanion: (id: string) => http<ScreenCompanionToken>(`${one(id)}/room/screen-companion`, { method: 'POST' }),
 }
+
+/** A screen-only LiveKit connection for the same person (Android app phone screen sharing). */
+export type ScreenCompanionToken = { url: string; token: string; identity: string; name: string; expiresUtc: string }
 
 // ---- Customers and guests (anonymous; the invitation token is the credential) ---------------
 
@@ -95,6 +106,7 @@ export const guestRoomApi = {
   chat: (token: string) => http<{ items: ChatItem[] }>(`${tok(token)}/chat`).then((r) => r.items),
   postChat: (token: string, body: string, name?: string) =>
     http<ChatItem>(`${tok(token)}/chat${name ? `?name=${encodeURIComponent(name)}` : ''}`, { method: 'POST', body: { body } }),
+  screenCompanion: (token: string) => http<ScreenCompanionToken>(`${tok(token)}/screen-companion`, { method: 'POST' }),
   /** Leaving the waiting room. `keepalive` lets it finish while the tab is closing. */
   leave: (token: string, entryId: string) => {
     const xsrf = document.cookie.split('; ').find((c) => c.startsWith('XSRF-TOKEN='))?.split('=')[1]

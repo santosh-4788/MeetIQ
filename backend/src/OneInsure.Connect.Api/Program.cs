@@ -1,4 +1,4 @@
-﻿using System.Threading.RateLimiting;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.DataProtection;
 using Dapper;
 using Microsoft.Extensions.Options;
@@ -9,6 +9,7 @@ using OneInsure.Connect.Api.Dashboard;
 using OneInsure.Connect.Api.Email;
 using OneInsure.Connect.Api.Employees;
 using OneInsure.Connect.Api.Infrastructure;
+using OneInsure.Connect.Api.Integrations;
 using OneInsure.Connect.Api.Meetings;
 using OneInsure.Connect.Api.Org;
 using OneInsure.Connect.Api.Recording;
@@ -32,6 +33,9 @@ if (string.IsNullOrWhiteSpace(connectionString))
         "Server: environment variable ConnectionStrings__OneInsure. It is never stored in appsettings.");
 
 builder.Services.Configure<SecurityOptions>(builder.Configuration.GetSection("Security"));
+builder.Services.Configure<DailyLogoutOptions>(builder.Configuration.GetSection("Security:DailyLogout"));
+builder.Services.AddSingleton<DailyLogoutService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<DailyLogoutService>());
 builder.Services.Configure<PublicEndpointOptions>(builder.Configuration.GetSection("PublicEndpoints"));
 builder.Services.AddSingleton(new Db(connectionString));
 builder.Services.AddSingleton<IClock, SystemClock>();
@@ -49,6 +53,8 @@ builder.Services.AddSingleton<ReminderWorker>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ReminderWorker>());
 builder.Services.AddSingleton<MeetingExpiryWorker>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<MeetingExpiryWorker>());
+builder.Services.AddSingleton<MeetingAutoEndWorker>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<MeetingAutoEndWorker>());
 builder.Services.AddMemoryCache();
 // Phase 4 — video room. LiveKit:ApiKey/ApiSecret only from user secrets or environment variables; missing → join endpoints answer 503.
 builder.Services.Configure<LiveKitOptions>(builder.Configuration.GetSection("LiveKit"));
@@ -68,6 +74,45 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<RecorderWorker>())
 builder.Services.AddSingleton<RetentionWorker>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<RetentionWorker>());
 builder.Services.AddScoped<RecordingService>();
+// External integration API (12 Nov 2026): API keys per portal, webhooks, OpenAPI document for /api/ext/v1.
+builder.Services.Configure<IntegrationOptions>(builder.Configuration.GetSection("Integrations"));
+builder.Services.AddScoped<ExternalApiEndpoints.ExtServices>();
+builder.Services.AddHttpClient(WebhookWorker.HttpClientName, c => c.Timeout = TimeSpan.FromSeconds(10))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false }); // no redirects: the SSRF check covers the URL actually called
+builder.Services.AddSingleton<WebhookWorker>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<WebhookWorker>());
+// Chat (20 Nov 2026, documentation/CHAT_MODULE_PHASE1.md): SignalR is part of ASP.NET Core (no package). Off until the CHAT switch is on.
+builder.Services.Configure<OneInsure.Connect.Api.Chat.ChatOptions>(builder.Configuration.GetSection("Chat"));
+builder.Services.AddSignalR(o =>
+{
+    o.KeepAliveInterval = TimeSpan.FromSeconds(15);
+    o.ClientTimeoutInterval = TimeSpan.FromSeconds(30); // a closed laptop / lost network shows offline within ~30 s
+    o.MaximumReceiveMessageSize = 16 * 1024;            // clients only send tiny signals (typing, delivered)
+}).AddJsonProtocol(o => o.PayloadSerializerOptions.Converters.Add(new UtcDateTimeConverter()));
+builder.Services.AddSingleton<OneInsure.Connect.Api.Chat.PresenceTracker>();
+builder.Services.AddSingleton<OneInsure.Connect.Api.Chat.PresenceService>();
+builder.Services.AddSingleton<OneInsure.Connect.Api.Chat.ChatPush>();
+builder.Services.AddSingleton<OneInsure.Connect.Api.Chat.ChatFileScanSignal>();
+builder.Services.AddScoped<OneInsure.Connect.Api.Chat.ChatEndpoints.ChatServices>();
+builder.Services.AddSingleton<OneInsure.Connect.Api.Chat.ChatPresenceSweeper>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<OneInsure.Connect.Api.Chat.ChatPresenceSweeper>());
+builder.Services.AddSingleton<OneInsure.Connect.Api.Chat.ChatFileScanWorker>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<OneInsure.Connect.Api.Chat.ChatFileScanWorker>());
+builder.Services.AddScoped<OneInsure.Connect.Api.Chat.ChatCallEndpoints.CallServices>();
+builder.Services.AddSingleton<OneInsure.Connect.Api.Chat.ChatCallWorker>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<OneInsure.Connect.Api.Chat.ChatCallWorker>());
+// Chat Phase 4: notes, tasks, reminders, My Day (V030). Off until the CHAT_TASKS switch is on.
+builder.Services.AddScoped<OneInsure.Connect.Api.Chat.ChatWorkEndpoints.WorkServices>();
+builder.Services.AddSingleton<OneInsure.Connect.Api.Chat.ChatReminderWorker>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<OneInsure.Connect.Api.Chat.ChatReminderWorker>());
+// Chat Phase 5: advanced chat - scheduled / saved / pinned messages, @mentions, favourites, quiet hours (V031). Off until the CHAT_ADVANCED switch is on.
+builder.Services.AddSingleton<OneInsure.Connect.Api.Chat.ChatScheduledMessageWorker>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<OneInsure.Connect.Api.Chat.ChatScheduledMessageWorker>());
+builder.Services.AddOpenApi(ExternalApiEndpoints.DocumentName, o =>
+{
+    o.ShouldInclude = d => d.GroupName == ExternalApiEndpoints.DocumentName;
+    o.AddDocumentTransformer<ExternalApiDocument>();
+});
 // Development only: LiveKit cannot trust the self-signed https dev certificate, so its webhooks arrive on an extra
 // plain-http listener bound to loopback that serves only the webhook path (LiveKit:WebhookListenUrl, e.g. http://127.0.0.1:5080).
 // A second API instance on the same PC (e.g. a test instance) skips the listener instead of failing to start.
@@ -113,6 +158,7 @@ builder.Services.AddRateLimiter(o =>
         _ => new FixedWindowRateLimiterOptions { PermitLimit = c.RequestServices.GetRequiredService<IOptions<MeetingOptions>>().Value.JoinPermitPerMinute, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
     o.AddPolicy(RoomEndpoints.GuestRateLimit, c => RateLimitPartition.GetFixedWindowLimiter(Ip(c),
         _ => new FixedWindowRateLimiterOptions { PermitLimit = c.RequestServices.GetRequiredService<IOptions<MeetingOptions>>().Value.WaitingRoomPermitPerMinute, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+    OneInsure.Connect.Api.Chat.ChatEndpoints.AddChatRateLimits(o);
 });
 
 var app = builder.Build();
@@ -145,6 +191,7 @@ if (webhookListener is not null)
 if (!app.Environment.IsDevelopment()) app.UseHsts();
 app.UseSecurityHeaders();
 app.UseCsrfProtection();
+app.UseExternalApi();
 app.UseAuthentication();
 app.UseRateLimiter();
 app.UseAuthorization();
@@ -152,7 +199,10 @@ app.UsePendingPasswordChangeGate();
 
 var api = app.MapGroup("/api/v1");
 api.MapAuthEndpoints();
+api.MapDailyLogoutEndpoints();
 api.MapAccountEndpoints();
+api.MapProfilePhotoEndpoints();
+api.MapAppearanceEndpoints(); // portal and chat theme per user (V036, 25 Nov 2026)
 api.MapOrgEndpoints();
 api.MapEmployeeEndpoints();
 api.MapUserAdminEndpoints();
@@ -162,6 +212,8 @@ api.MapMeetingEndpoints();
 api.MapCalendarEndpoints();
 api.MapNotificationEndpoints();
 api.MapRoomEndpoints();
+api.MapRoomFeatureEndpoints();
+api.MapMeetingMinutesEndpoints();
 api.MapMeetingLinkEndpoints();
 api.MapLiveKitWebhook();
 api.MapRecordingPolicyEndpoints();
@@ -169,6 +221,15 @@ api.MapRecordingRoomEndpoints();
 api.MapRecordingLibraryEndpoints();
 api.MapReportsEndpoints();
 api.MapAuditEndpoints();
+api.MapIntegrationAdminEndpoints();
+OneInsure.Connect.Api.Chat.ChatEndpoints.MapChatEndpoints(api);
+OneInsure.Connect.Api.Chat.ChatCallEndpoints.MapChatCallEndpoints(api);
+OneInsure.Connect.Api.Chat.ChatWorkEndpoints.MapChatWorkEndpoints(api);
+OneInsure.Connect.Api.Chat.ChatAdvancedEndpoints.MapChatAdvancedEndpoints(api);
+app.MapHub<OneInsure.Connect.Api.Chat.ChatHub>("/api/v1/hubs/chat");
+app.MapExternalApi();
+// 13 Nov 2026: the API description is for people given the API Documentation page (api.docs.view) or integration admins - not public.
+app.MapOpenApi("/api/ext/openapi/{documentName}.json").RequireAnyPermission("api.docs.view", "integrations.manage");
 api.MapGet("/health", async (Db db, CancellationToken ct) =>
 {
     try

@@ -249,13 +249,13 @@ public sealed class RoomTests(ApiFixture fx)
         Assert.Equal(HttpStatusCode.NoContent, (await host.PostAsync($"/api/v1/meetings/{m.Id}/room/waiting/{hostEntryId}/admit")).StatusCode);
         Assert.Equal(HttpStatusCode.Conflict, (await host.PostAsync($"/api/v1/meetings/{m.Id}/room/waiting/{hostEntryId}/admit")).StatusCode);
 
-        // Admitted: the poll now carries the LiveKit connection — no roomAdmin, no screen share, the chosen name.
+        // Admitted: the poll now carries the LiveKit connection — no roomAdmin, screen share allowed (12 Nov 2026), the chosen name.
         var admitted = await Json(await gita.Http.GetAsync($"/api/v1/join/{gitaToken}/entry/{entryId}"));
         Assert.Equal("ADMITTED", admitted.GetProperty("status").GetString());
         var guestClaims = Claims(admitted.GetProperty("connection").GetProperty("token").GetString()!);
         Assert.False(guestClaims.GetProperty("video").GetProperty("roomAdmin").GetBoolean());
         Assert.True(guestClaims.GetProperty("video").GetProperty("canPublish").GetBoolean());
-        Assert.DoesNotContain("screen_share", Sources(guestClaims));
+        Assert.Contains("screen_share", Sources(guestClaims)); // 12 Nov 2026: guests may present too
         Assert.Equal("Gita G.", guestClaims.GetProperty("name").GetString());
         Assert.Equal(m.Room, guestClaims.GetProperty("video").GetProperty("room").GetString());
         Assert.Equal(1, await Count("SELECT COUNT(*) FROM app.AuditLog WHERE EntityId = @id AND [Action] = 'WAITING_ROOM_ADMITTED'", new { id = m.Id.ToString() }));
@@ -308,6 +308,57 @@ public sealed class RoomTests(ApiFixture fx)
         Assert.Equal("TOO_EARLY", (await Json(early)).GetProperty("reason").GetString());
     }
 
+    /// <summary>The participant was in the LiveKit room (what the participant_joined webhook records).</summary>
+    Task WasInRoom(long mid, string email) => Exec("""
+        INSERT mtg.MeetingAttendance (MeetingId, ParticipantId, JoinedUtc, LeftUtc, LeaveReason, ClientInfo)
+        SELECT @mid, ParticipantId, SYSUTCDATETIME(), SYSUTCDATETIME(), 'LEFT', CONCAT('livekit:test-', NEWID()) FROM mtg.MeetingParticipants WHERE MeetingId = @mid AND GuestEmail = @email
+        """, new { mid, email });
+
+    [Fact]
+    public async Task Rejoining_after_being_in_the_room_needs_the_host_again_with_or_without_a_waiting_room()
+    {
+        var host = await SignedIn("rhost@test.invalid");
+
+        // Waiting room on: admitted once, an unused admission still lets them in (connection failed before they got in) ...
+        var m = await Book(host, 511, "Rejoin review", guests: [new { name = "Rita Rejoin", email = "rita.room@test.invalid" }]);
+        var rita = await fx.NewClientAsync();
+        var token = await GuestToken(m.Mid, "rita.room@test.invalid");
+        Assert.Equal("WAITING", (await Json(await rita.PostAsync($"/api/v1/join/{token}/enter", new { }))).GetProperty("status").GetString());
+        var first = (await Json(await host.Http.GetAsync($"/api/v1/meetings/{m.Id}/room/waiting"))).GetProperty("items")[0];
+        Assert.False(first.GetProperty("rejoin").GetBoolean());
+        Assert.Equal(HttpStatusCode.NoContent, (await host.PostAsync($"/api/v1/meetings/{m.Id}/room/waiting/{first.GetProperty("id").GetString()}/admit")).StatusCode);
+        Assert.Equal("ADMITTED", (await Json(await rita.PostAsync($"/api/v1/join/{token}/enter", new { }))).GetProperty("status").GetString());
+
+        // ... but once they have been in the room and come back, they wait for a host again, and the hosts are told it is a rejoin.
+        await WasInRoom(m.Mid, "rita.room@test.invalid");
+        var back = await rita.PostAsync($"/api/v1/join/{token}/enter", new { });
+        Assert.Equal(HttpStatusCode.Accepted, back.StatusCode);
+        var backEntry = (await Json(back)).GetProperty("entryId").GetString()!;
+        Assert.Equal(HttpStatusCode.Forbidden, (await rita.Http.GetAsync($"/api/v1/join/{token}/chat")).StatusCode); // old admission used up
+        var waiting = (await Json(await host.Http.GetAsync($"/api/v1/meetings/{m.Id}/room/waiting"))).GetProperty("items")[0];
+        Assert.True(waiting.GetProperty("rejoin").GetBoolean());
+        Assert.Equal(1, await Count("SELECT COUNT(*) FROM mtg.MeetingNotifications WHERE MeetingId = @mid AND [Type] = 'ADMIT_REQUEST' AND Title LIKE N'%asking to rejoin%'", new { mid = m.Mid }));
+        // Rejected: stays out.
+        Assert.Equal(HttpStatusCode.NoContent, (await host.PostAsync($"/api/v1/meetings/{m.Id}/room/waiting/{waiting.GetProperty("id").GetString()}/reject")).StatusCode);
+        Assert.Equal("REJECTED", (await Json(await rita.Http.GetAsync($"/api/v1/join/{token}/entry/{backEntry}"))).GetProperty("status").GetString());
+        Assert.Equal(HttpStatusCode.Forbidden, (await rita.PostAsync($"/api/v1/join/{token}/enter", new { })).StatusCode);
+
+        // Waiting room off: the first join is direct as before, a rejoin after being in the room waits for a host.
+        var open = await Book(host, 512, "Rejoin open", guests: [new { name = "Ravi Return", email = "ravi.room@test.invalid" }], waitingRoom: false);
+        var ravi = await fx.NewClientAsync();
+        var raviToken = await GuestToken(open.Mid, "ravi.room@test.invalid");
+        Assert.Equal("ADMITTED", (await Json(await ravi.PostAsync($"/api/v1/join/{raviToken}/enter", new { }))).GetProperty("status").GetString());
+        await WasInRoom(open.Mid, "ravi.room@test.invalid");
+        var raviBack = await ravi.PostAsync($"/api/v1/join/{raviToken}/enter", new { });
+        Assert.Equal(HttpStatusCode.Accepted, raviBack.StatusCode);
+        var raviEntry = (await Json(raviBack)).GetProperty("entryId").GetString()!;
+        Assert.Equal(HttpStatusCode.Forbidden, (await ravi.Http.GetAsync($"/api/v1/join/{raviToken}/chat")).StatusCode); // not while waiting
+        var raviWaiting = (await Json(await host.Http.GetAsync($"/api/v1/meetings/{open.Id}/room/waiting"))).GetProperty("items")[0];
+        Assert.Equal(HttpStatusCode.NoContent, (await host.PostAsync($"/api/v1/meetings/{open.Id}/room/waiting/{raviWaiting.GetProperty("id").GetString()}/admit")).StatusCode);
+        Assert.Equal("ADMITTED", (await Json(await ravi.Http.GetAsync($"/api/v1/join/{raviToken}/entry/{raviEntry}"))).GetProperty("status").GetString());
+        Assert.Equal(HttpStatusCode.OK, (await ravi.Http.GetAsync($"/api/v1/join/{raviToken}/chat")).StatusCode);
+    }
+
     // ---- Host controls -------------------------------------------------------------------------------------------
 
     [Fact]
@@ -353,7 +404,12 @@ public sealed class RoomTests(ApiFixture fx)
         Assert.Contains(fx.LiveKit.For(m.Room), c => c.Method == "DeleteRoom");
         Assert.Equal(1, await Count("SELECT COUNT(*) FROM mtg.Meetings WHERE MeetingId = @mid AND [Status] = 'COMPLETED' AND ActualEndUtc IS NOT NULL AND ActualEndUtc >= ActualStartUtc", new { mid = m.Mid }));
         Assert.Equal(0, await Count("SELECT COUNT(*) FROM mtg.MeetingAttendance WHERE MeetingId = @mid AND LeftUtc IS NULL", new { mid = m.Mid }));
-        Assert.Equal(HttpStatusCode.Conflict, (await host.PostAsync($"/api/v1/meetings/{m.Id}/room/end")).StatusCode);
+        // Ending again is idempotent (13 Nov 2026): 204, nothing processed twice (one audit row, one DeleteRoom, below).
+        var deletes = fx.LiveKit.For(m.Room).Count(c => c.Method == "DeleteRoom");
+        Assert.Equal(HttpStatusCode.NoContent, (await host.PostAsync($"/api/v1/meetings/{m.Id}/room/end")).StatusCode);
+        Assert.Equal(deletes, fx.LiveKit.For(m.Room).Count(c => c.Method == "DeleteRoom"));
+        // Everyone is told in-band before the room closes.
+        Assert.Contains(fx.LiveKit.For(m.Room), c => c.Method == "SendData" && c.Body.GetProperty("topic").GetString() == "oic.meeting");
         foreach (var action in new[] { "ROOM_PARTICIPANT_MUTED", "ROOM_PARTICIPANT_REMOVED", "MEETING_ENDED" })
             Assert.Equal(1, await Count("SELECT COUNT(*) FROM app.AuditLog a JOIN auth.Users u ON u.UserId = a.ActorUserId WHERE a.EntityId = @id AND a.[Action] = @action AND u.Email = N'rhost@test.invalid'",
                 new { id = m.Id.ToString(), action }));

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { AnimatePresence, motion } from 'motion/react'
-import { Bell, CalendarClock, CheckCheck, ChevronDown, ChevronRight, KeyRound, LoaderCircle, LogOut, Menu, Plus, Search, UserRound } from 'lucide-react'
+import { Bell, CalendarClock, Camera, CheckCheck, ChevronDown, ChevronRight, KeyRound, LoaderCircle, LogOut, Menu, Palette, Plus, Search, UserRound } from 'lucide-react'
 import { NOTIFICATIONS_CHANGED, notificationsApi, type AppNotification } from '../api/notifications'
 import { useAuth } from '../auth/AuthContext'
 import { Avatar } from '../components/ui/Avatar'
+import { ProfilePhotoDialog } from '../components/ProfilePhotoDialog'
 import { ButtonLink, IconButton } from '../components/ui/Button'
 import { Badge } from '../components/ui/Feedback'
 import { DEFAULT_TIME_ZONE, DEMO_MODE } from '../config'
@@ -12,6 +13,7 @@ import { cn } from '../lib/cn'
 import { formatRelative } from '../lib/format'
 import { notificationIcon, safeLink } from '../pages/notifications/notificationMeta'
 import { allNavItems } from './navigation'
+import { useChat } from '../pages/chat/ChatProvider'
 
 function useOutsideClose<T extends HTMLElement>(open: boolean, close: () => void) {
   const ref = useRef<T>(null)
@@ -47,7 +49,7 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
       </IconButton>
       <div className="min-w-0">
         <nav aria-label="Breadcrumb" className="hidden items-center gap-1 text-[12px] text-ink-muted sm:flex">
-          <Link to="/dashboard" className="hover:text-ink">Home</Link>
+          <Link to="/" className="hover:text-ink">Home</Link>
           {current && current.to !== '/dashboard' && (
             <>
               <ChevronRight className="size-3" />
@@ -70,12 +72,17 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
         {can('meetings.create') && (
           <>
             <span className="hidden sm:block">
-              <ButtonLink to="/schedule" leftIcon={<Plus className="size-4" />} className="btn-shine">
-                New Meeting
+              <ButtonLink to="/schedule" leftIcon={<Plus className="size-4" />} className="btn-shine" data-testid="header-schedule">
+                Schedule meeting
               </ButtonLink>
             </span>
-            <ButtonLink to="/schedule" aria-label="New meeting" title="New meeting" className="size-10 px-0 sm:hidden">
-              <Plus className="size-5" />
+            {/* GoodDay #14223: px-0! - cn() does not merge classes, so the button's own px-4 won over px-0 and squeezed the
+                icon to 8 px (an empty blue square on phones). shrink-0 keeps the icon at its full 20 px. */}
+            {/* GoodDay #14223 (reopened again 14 Nov evening): an icon-only square was still read as "not visible properly", so
+                phones get a labelled "+ Schedule" pill. The icon's size is set as SVG attributes too, not only by CSS. */}
+            <ButtonLink to="/schedule" aria-label="Schedule meeting" title="Schedule meeting" className="gap-1 px-3! text-[13px] sm:hidden" data-testid="header-schedule-mobile">
+              <Plus width={18} height={18} strokeWidth={2.5} className="size-[18px] shrink-0" aria-hidden />
+              <span>Schedule</span>
             </ButtonLink>
           </>
         )}
@@ -89,14 +96,17 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
 function GlobalSearch() {
   const navigate = useNavigate()
   const { can } = useAuth()
+  const chatCtx = useChat()
+  const chatOn = chatCtx.enabled
+  const tasksOn = chatOn && !!(chatCtx.status?.enabled && chatCtx.status.tasks)
   const [q, setQ] = useState('')
   const [open, setOpen] = useState(false)
   const ref = useOutsideClose<HTMLDivElement>(open, () => setOpen(false))
   const inputRef = useRef<HTMLInputElement>(null)
   // Phase 1: searches pages/modules. Phase 3 extends this to meetings, employees and customers via /api/v1/search.
   const results = useMemo(
-    () => allNavItems.filter((i) => (!i.permission || can(i.permission)) && i.label.toLowerCase().includes(q.trim().toLowerCase())).slice(0, 6),
-    [q, can],
+    () => allNavItems.filter((i) => (!i.permission || can(i.permission)) && (!i.feature || (i.feature === 'tasks' ? tasksOn : chatOn)) && i.label.toLowerCase().includes(q.trim().toLowerCase())).slice(0, 6),
+    [q, can, chatOn, tasksOn],
   )
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -356,17 +366,19 @@ function BellDropdown({ items, unread, onItem, onMarkAll, onOpen, loading, error
 function ProfileMenu() {
   const { user, signOut } = useAuth()
   const [open, setOpen] = useState(false)
+  const [photoOpen, setPhotoOpen] = useState(false)
   const ref = useOutsideClose<HTMLDivElement>(open, () => setOpen(false))
   if (!user) return null
   return (
     <div ref={ref} className="relative">
+      <ProfilePhotoDialog open={photoOpen} onClose={() => setPhotoOpen(false)} />
       <button
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
         aria-haspopup="menu"
         className="flex items-center gap-2.5 rounded-md py-1 pr-1.5 pl-1 transition-colors hover:bg-navy-900/5 sm:pr-2"
       >
-        <Avatar name={user.displayName} src={user.photoUrl} size={34} />
+        <Avatar name={user.displayName} src={user.photoUrl} userId={user.id} size={34} />
         <span className="hidden min-w-0 text-left lg:block">
           <span className="block max-w-36 truncate text-[13px] leading-[18px] font-semibold text-ink">{user.displayName}</span>
           <span className="block max-w-36 truncate text-[11.5px] leading-4 text-ink-secondary">{user.department}</span>
@@ -377,7 +389,7 @@ function ProfileMenu() {
         {open && (
           <motion.div {...dropdownMotion} role="menu" className="absolute right-0 mt-2 w-64 overflow-hidden rounded-lg border border-line bg-surface shadow-overlay">
             <div className="flex items-center gap-3 border-b border-line p-4">
-              <Avatar name={user.displayName} size={40} />
+              <Avatar name={user.displayName} userId={user.id} size={40} />
               <div className="min-w-0">
                 <p className="truncate text-[13.5px] font-semibold">{user.displayName}</p>
                 <p className="truncate text-[12px] text-ink-secondary">{user.designation}</p>
@@ -386,6 +398,10 @@ function ProfileMenu() {
             </div>
             <div className="p-1.5">
               <MenuLink to="/settings" icon={<UserRound className="size-4" />} onClick={() => setOpen(false)}>My profile &amp; settings</MenuLink>
+              <MenuLink to="/settings#appearance" icon={<Palette className="size-4" />} onClick={() => setOpen(false)}>Theme &amp; appearance</MenuLink>
+              <button role="menuitem" type="button" onClick={() => (setOpen(false), setPhotoOpen(true))} className="flex w-full items-center gap-2.5 rounded-sm px-2.5 py-2 text-[13px] font-medium text-ink hover:bg-canvas" data-testid="menu-profile-photo">
+                <Camera className="size-4" /> Change profile picture
+              </button>
               <MenuLink to="/change-password" icon={<KeyRound className="size-4" />} onClick={() => setOpen(false)}>Change password</MenuLink>
             </div>
             <div className="border-t border-line p-1.5">

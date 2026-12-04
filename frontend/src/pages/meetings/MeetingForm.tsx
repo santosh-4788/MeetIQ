@@ -28,12 +28,14 @@ import { CustomerPicker, type PickedCustomer } from '../customers/CustomerPicker
 import { ConflictDialog, ConflictList } from './Conflicts'
 import { CUSTOMER_CATEGORIES, INTERNAL_CATEGORIES, combineMeetingDetails, conflictLabel, dbCategoryLabel, isCustomerCategory, useTimeZone } from './meta'
 import { useAvailability, type AvailabilityState } from './useAvailability'
+import { newParticipant, ParticipantRows, participantsPayload, PrarambhField, validatePlvc, type ParticipantRow } from './PlvcFields'
+import './schedule.css'
 
 /** Whether a meeting category can be recorded (GET /meetings/recording-options). */
-type RecordingOption = { category: string; policyCode: string; policyTitle: string; enabled: boolean; requirement: string }
+type RecordingOption = { category: string; policyCode: string; policyTitle: string; enabled: boolean; requirement: string; consentMode?: 'CONSENT_REQUIRED' | 'NOTIFICATION_ONLY' }
 
 const DURATIONS = [15, 30, 45, 60, 90, 120, 180, 240, 300, 360, 420, 480]
-const MAX_GUESTS = 20
+const MAX_GUESTS = 100
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
 
 /** The "Repeat" section's draft state. `null` means "does not repeat". New meetings only (see MeetingForm). */
@@ -62,7 +64,7 @@ type Form = {
 }
 
 function defaultRecurrence(date: string, weekday: Weekday): RecurrenceDraft {
-  return { pattern: 'WEEKLY', interval: 1, byWeekdays: [weekday], endType: 'COUNT', endCount: 10, endUntilDate: addDays(date, 90) }
+  return { pattern: 'WEEKLY', interval: 1, byWeekdays: [weekday], endType: 'UNTIL', endCount: 10, endUntilDate: addDays(date, 90) } // GoodDay #14217: end date only
 }
 
 const WEEKDAY_BY_JS_DAY: Weekday[] = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT']
@@ -201,11 +203,20 @@ function MeetingForm({ existing }: { existing?: MeetingDetail }) {
   }, [])
   const recordingOption = recordingOptions?.find((o) => o.category === form.category)
   const recordingOff = !!recordingOption && !recordingOption.enabled
+  // GoodDay #14218: a mandatory policy (e.g. Customer PLVC) leaves nothing to choose - recording starts automatically, so the
+  // No recording / Optional / Required choice is not offered (it was misleading: "No recording" was ignored by the policy anyway).
+  const recordingMandatory = !!recordingOption && recordingOption.enabled && recordingOption.requirement === 'MANDATORY'
   useEffect(() => {
     if (recordingOff && form.recordingPolicy !== 'NONE') setForm((f) => ({ ...f, recordingPolicy: 'NONE' }))
-  }, [recordingOff, form.recordingPolicy])
+    else if (recordingMandatory && form.recordingPolicy !== 'REQUIRED') setForm((f) => ({ ...f, recordingPolicy: 'REQUIRED' }))
+  }, [recordingOff, recordingMandatory, form.recordingPolicy])
 
   const customerMeeting = isCustomerCategory(form.category)
+  // Customer – PLVC (new meetings): Prarambh Main ID + participant rows instead of picking a customer record (12 Nov 2026).
+  const plvcNew = !existing && form.category === 'CUSTOMER_PLVC'
+  const [prarambh, setPrarambh] = useState('')
+  const [plvcRows, setPlvcRows] = useState<ParticipantRow[]>([newParticipant(0)])
+  const [plvcSeq, setPlvcSeq] = useState(1)
   const times = toUtc(form, tz)
   const editable = !existing || existing.status === 'DRAFT' || existing.status === 'SCHEDULED'
 
@@ -233,7 +244,8 @@ function MeetingForm({ existing }: { existing?: MeetingDetail }) {
     if (!times) v.startUtc = 'Enter a valid date and start time.'
     else if (status !== 'DRAFT' && (existing?.status !== 'SCHEDULED' || times.startUtc !== parseUtc(existing.startUtc).toISOString()) && parseUtc(times.startUtc).getTime() < Date.now() - 60_000)
       v.startUtc = 'The start time is in the past. Choose a future time.'
-    if (!existing && customerMeeting && !customer) v.customerId = 'Select the customer for a customer meeting.'
+    if (plvcNew) Object.assign(v, validatePlvc(prarambh, plvcRows))
+    else if (!existing && customerMeeting && !customer) v.customerId = 'Select the customer for a customer meeting.'
     guests.forEach((g, i) => {
       if (!g.name.trim()) v[`guests[${i}].name`] = 'Guest name is required.'
       if (!EMAIL_RE.test(g.email.trim())) v[`guests[${i}].email`] = 'Enter a valid e-mail address.'
@@ -245,8 +257,7 @@ function MeetingForm({ existing }: { existing?: MeetingDetail }) {
     const r = form.recurrence
     if (r) {
       if (r.pattern === 'WEEKLY' && r.byWeekdays.length === 0) v['recurrence.byWeekdays'] = 'Choose at least one day of the week.'
-      if (r.endType === 'COUNT' && (!r.endCount || r.endCount < 2 || r.endCount > MAX_RECURRENCE_OCCURRENCES))
-        v['recurrence.endCount'] = `Choose between 2 and ${MAX_RECURRENCE_OCCURRENCES} occurrences.`
+      // GoodDay #14217: no occurrences message - the editor only ever holds 2-52 (clamped on leaving the field).
       if (r.endType === 'UNTIL' && (!r.endUntilDate || (times && zonedToUtc(r.endUntilDate, '23:59', tz).getTime() <= parseUtc(times.startUtc).getTime())))
         v['recurrence.endUntilDate'] = 'The end date must be after the first occurrence.'
     }
@@ -292,9 +303,10 @@ function MeetingForm({ existing }: { existing?: MeetingDetail }) {
         ...common,
         timeZoneId: tz,
         employeeIds: people.map((p) => p.id),
-        customerId: isCustomerCategory(form.category) ? customer?.id ?? null : null,
+        customerId: isCustomerCategory(form.category) && !plvcNew ? customer?.id ?? null : null,
         guests: guests.map((g) => ({ name: g.name.trim(), email: g.email.trim() })),
         recurrence: recurrencePayload(form.recurrence),
+        ...(plvcNew ? { prarambhMainId: prarambh.trim(), participants: participantsPayload(plvcRows) } : {}),
       }
       const r = await meetingsApi.createRecurring(body)
       toast.success(`${r.occurrences.length} meeting${r.occurrences.length === 1 ? '' : 's'} scheduled. Invitations are on their way.`)
@@ -305,8 +317,9 @@ function MeetingForm({ existing }: { existing?: MeetingDetail }) {
         timeZoneId: tz,
         status: status === 'DRAFT' ? 'DRAFT' : 'SCHEDULED',
         employeeIds: people.map((p) => p.id),
-        customerId: isCustomerCategory(form.category) ? customer?.id ?? null : null,
+        customerId: isCustomerCategory(form.category) && !plvcNew ? customer?.id ?? null : null,
         guests: guests.map((g) => ({ name: g.name.trim(), email: g.email.trim() })),
+        ...(plvcNew ? { prarambhMainId: prarambh.trim(), participants: participantsPayload(plvcRows) } : {}),
       }
       const r = await meetingsApi.create(body)
       finish(r.id, r.warnings, status === 'DRAFT' ? `Draft saved (${r.meetingCode}).` : `Meeting ${r.meetingCode} scheduled. Invitations are on their way.`)
@@ -371,13 +384,14 @@ function MeetingForm({ existing }: { existing?: MeetingDetail }) {
   const rescheduling = existing?.status === 'SCHEDULED' && times && (times.startUtc !== parseUtc(existing.startUtc).toISOString() || times.endUtc !== parseUtc(existing.endUtc).toISOString())
 
   return (
-    <form onSubmit={onSubmit} onKeyDown={onKeyDown} noValidate className="grid grid-cols-1 gap-5 xl:grid-cols-3">
-      <div className="flex min-w-0 flex-col gap-5 xl:col-span-2">
+    <form onSubmit={onSubmit} onKeyDown={onKeyDown} noValidate className="oic-sched grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_300px] xl:grid-cols-[minmax(0,1fr)_340px]" data-testid="schedule-form">
+      <div className="flex min-w-0 flex-col gap-4">
         {error && <Alert tone="danger">{error}</Alert>}
 
         <Card>
           <CardHeader title="Meeting details" />
           <div className="flex flex-col gap-4 px-5 pb-5">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <TextField label="Title" value={form.title} onChange={(e) => set('title', e.target.value)} error={errors.title} maxLength={200} autoComplete="off" placeholder="e.g. Weekly claims review" data-autofocus />
             <SelectField
               label="Category"
@@ -409,11 +423,20 @@ function MeetingForm({ existing }: { existing?: MeetingDetail }) {
                 {INTERNAL_FORMATS.map((c) => <option key={c} value={c}>{dbCategoryLabel[c]}</option>)}
               </SelectField>
             )}
+            </div>
 
             {customerMeeting && (
-              <div className="flex flex-col gap-4 rounded-md border border-line bg-surface-muted p-4">
-                {existing ? (
+              <div className="flex flex-col gap-3 rounded-xl border border-line bg-surface-muted p-3.5">
+                {plvcNew ? (
+                  <div className="flex flex-col gap-4" data-testid="plvc-fields">
+                    <PrarambhField value={prarambh} onChange={(v) => { setPrarambh(v); setErrors((x) => ({ ...x, prarambhMainId: '' })) }} error={errors.prarambhMainId || undefined} />
+                    <ParticipantRows rows={plvcRows} errors={errors} nextKey={() => { setPlvcSeq((n) => n + 1); return plvcSeq }}
+                      onChange={(r) => { setPlvcRows(r); setErrors((x) => Object.fromEntries(Object.entries(x).filter(([k]) => !k.startsWith('participants')))) }}
+                      hint="The first participant is the customer. Every participant gets a personal, expiring join link by e-mail." />
+                  </div>
+                ) : existing ? (
                   <div>
+                    {existing.prarambhMainId && <p className="mb-2 text-[13px] text-ink"><span className="font-semibold">Prarambh Main ID:</span> <span data-testid="prarambh-readonly">{existing.prarambhMainId}</span></p>}
                     <p className="text-[13px] font-semibold text-ink">Customer</p>
                     <p className="mt-1 text-[13.5px] text-ink">{existing.customer?.name ?? '—'}{existing.customer?.customerRef && <span className="ml-1.5 text-[12px] text-ink-secondary">{existing.customer.customerRef}</span>}</p>
                     <p className="text-[12px] text-ink-secondary">The customer of a meeting cannot be changed.</p>
@@ -445,7 +468,7 @@ function MeetingForm({ existing }: { existing?: MeetingDetail }) {
               onChange={(e) => set('details', e.target.value)}
               error={errors.details}
               maxLength={4000}
-              rows={5}
+              rows={3}
               placeholder="Enter the meeting agenda, discussion topics, purpose and any additional information..."
             />
           </div>
@@ -505,6 +528,17 @@ function MeetingForm({ existing }: { existing?: MeetingDetail }) {
         <Card>
           <CardHeader title="Recording and access" />
           <div className="flex flex-col gap-4 px-5 pb-5">
+            {recordingMandatory ? (
+              <div className="flex items-start gap-2.5 rounded-md border border-danger/25 bg-danger/[0.06] px-3 py-2.5 text-[13px] text-ink" data-testid="schedule-recording-mandatory">
+                <span className="mt-1 size-2.5 shrink-0 rounded-full bg-danger" aria-hidden />
+                <span>
+                  <strong>Recording starts automatically</strong> when the meeting starts — mandatory for this meeting type ({recordingOption?.policyTitle}).{' '}
+                  {recordingOption?.consentMode === 'NOTIFICATION_ONLY'
+                    ? 'Everyone is shown the recording notice and the REC indicator; no acceptance is needed.'
+                    : 'Each participant is asked to accept the recording notice.'}
+                </span>
+              </div>
+            ) : (
             <fieldset>
               <legend className="mb-1.5 text-[13px] font-semibold text-ink">Recording policy</legend>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
@@ -532,13 +566,14 @@ function MeetingForm({ existing }: { existing?: MeetingDetail }) {
                 </span>
               </p>
             </fieldset>
+            )}
             <Switch checked={form.waitingRoom} onChange={(v) => set('waitingRoom', v)} label="Waiting room: the host admits customers and guests" />
           </div>
         </Card>
       </div>
 
-      <div className="flex min-w-0 flex-col gap-5">
-        <div className="flex flex-col gap-5 xl:sticky xl:top-[88px]">
+      <div className="flex min-w-0 flex-col gap-4">
+        <div className="flex flex-col gap-4 lg:sticky lg:top-[88px]">
           <AvailabilityCard availability={availability} tz={tz} draft={existing?.status === 'DRAFT'} />
           <Card>
             <div className="flex flex-col gap-2 p-5">
@@ -650,10 +685,13 @@ function RecurrenceEditor({ value, onChange, errors }: { value: RecurrenceDraft;
   const set = <K extends keyof RecurrenceDraft>(k: K, v: RecurrenceDraft[K]) => onChange({ ...value, [k]: v })
   const toggleDay = (d: Weekday) => set('byWeekdays', value.byWeekdays.includes(d) ? value.byWeekdays.filter((x) => x !== d) : [...value.byWeekdays, d])
 
+  // GoodDay #14213: fields in a row are aligned by their tops (labels on one line, boxes on one line). Bits without a
+  // label of their own (the unit, the radio buttons) sit under an invisible label-height spacer so they line up with the boxes.
+  const spacer = <span className="invisible text-[13px] font-semibold" aria-hidden>.</span>
   return (
-    <div className="flex flex-col gap-4 rounded-md border border-line bg-surface-muted p-4">
-      <div className="flex flex-wrap items-end gap-3">
-        <SelectField label="Frequency" value={value.pattern} onChange={(e) => set('pattern', e.target.value as RecurrenceRule['pattern'])} className="w-40">
+    <div className="flex flex-col gap-4 rounded-md border border-line bg-surface-muted p-4" data-testid="recurrence-editor">
+      <div className="flex flex-wrap items-start gap-3">
+        <SelectField label="Frequency" value={value.pattern} onChange={(e) => set('pattern', e.target.value as RecurrenceRule['pattern'])} className="w-40" data-testid="repeat-frequency">
           <option value="DAILY">Daily</option>
           <option value="WEEKLY">Weekly</option>
           <option value="MONTHLY">Monthly</option>
@@ -665,9 +703,13 @@ function RecurrenceEditor({ value, onChange, errors }: { value: RecurrenceDraft;
           max={30}
           value={String(value.interval)}
           onChange={(e) => set('interval', Math.min(30, Math.max(1, Number(e.target.value) || 1)))}
-          hint={PATTERN_LABEL[value.pattern]}
           className="w-28"
+          data-testid="repeat-interval"
         />
+        <div className="flex flex-col gap-1.5">
+          {spacer}
+          <span className="flex h-11 items-center text-[13px] text-ink-secondary" data-testid="repeat-unit">{PATTERN_LABEL[value.pattern]}</span>
+        </div>
       </div>
 
       {value.pattern === 'WEEKLY' && (
@@ -692,35 +734,11 @@ function RecurrenceEditor({ value, onChange, errors }: { value: RecurrenceDraft;
         </fieldset>
       )}
 
-      <fieldset>
-        <legend className="mb-1.5 text-[13px] font-semibold text-ink">Ends</legend>
-        <div className="flex flex-col gap-3">
-          <div className="flex flex-wrap items-end gap-3">
-            <label className="flex h-11 items-center gap-2 text-[13px] text-ink">
-              <input type="radio" checked={value.endType === 'COUNT'} onChange={() => set('endType', 'COUNT')} className="size-4 accent-brand-500" />
-              After
-            </label>
-            <TextField
-              label="Occurrences"
-              type="number"
-              min={2}
-              max={MAX_RECURRENCE_OCCURRENCES}
-              value={String(value.endCount)}
-              onChange={(e) => (set('endType', 'COUNT'), set('endCount', Number(e.target.value) || 2))}
-              error={errors['recurrence.endCount']}
-              className="w-28"
-            />
-          </div>
-          <div className="flex flex-wrap items-end gap-3">
-            <label className="flex h-11 items-center gap-2 text-[13px] text-ink">
-              <input type="radio" checked={value.endType === 'UNTIL'} onChange={() => set('endType', 'UNTIL')} className="size-4 accent-brand-500" />
-              On date
-            </label>
-            <DateField label="End date" value={value.endUntilDate} onChange={(v) => (set('endType', 'UNTIL'), set('endUntilDate', v))} error={errors['recurrence.endUntilDate']} />
-          </div>
-        </div>
-      </fieldset>
-      <p className="text-[12px] text-ink-secondary">At most {MAX_RECURRENCE_OCCURRENCES} occurrences, within one year. Each one is a separate meeting that can be rescheduled or cancelled on its own.</p>
+      {/* GoodDay #14217 (reopened, 14 Nov): the "After [n] occurrences" choice and its box are removed - a series ends on a date. */}
+      <div className="flex flex-wrap items-start gap-3" data-testid="ends-on-date">
+        <DateField label="Ends on" value={value.endUntilDate} onChange={(v) => onChange({ ...value, endType: 'UNTIL', endUntilDate: v })} error={errors['recurrence.endUntilDate']} />
+      </div>
+      <p className="text-[12px] text-ink-secondary">The meeting repeats until this date (at most {MAX_RECURRENCE_OCCURRENCES} meetings, within one year). Each one is a separate meeting that can be rescheduled or cancelled on its own.</p>
     </div>
   )
 }
@@ -751,7 +769,7 @@ function ParticipantsCard({
           onChange={(p) => p && setPeople((xs) => (xs.some((x) => x.id === p.id) ? xs : [...xs, p]))}
           excludeIds={people.map((p) => p.id)}
           error={errors.employeeIds || undefined}
-          hint="Search by name or employee code. Up to 100 colleagues."
+          hint="Search by name or employee code. Up to 500 colleagues."
         />
         <ul className="flex flex-col gap-1.5">
           {user && (

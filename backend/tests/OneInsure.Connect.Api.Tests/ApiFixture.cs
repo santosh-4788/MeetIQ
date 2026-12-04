@@ -27,8 +27,10 @@ public sealed class ApiFixture : IAsyncLifetime
     public async Task InitializeAsync()
     {
         var root = FindRepoRoot();
+        // OIC_TEST_DATA_PATH: folder for the test database files, for LocalDB instances with a broken default folder.
+        var dataPath = Environment.GetEnvironmentVariable("OIC_TEST_DATA_PATH") is { Length: > 0 } dp ? $" -DataPath \"{dp}\"" : "";
         var psi = new ProcessStartInfo("powershell.exe",
-            $"-NoProfile -ExecutionPolicy Bypass -File \"{Path.Combine(root, "database", "deploy-database.ps1")}\" -Server \"{Server}\" -Database {Database} -CreateDatabase")
+            $"-NoProfile -ExecutionPolicy Bypass -File \"{Path.Combine(root, "database", "deploy-database.ps1")}\" -Server \"{Server}\" -Database {Database} -CreateDatabase{dataPath}")
         { RedirectStandardOutput = true, RedirectStandardError = true };
         using (var p = Process.Start(psi)!)
         {
@@ -51,6 +53,9 @@ public sealed class ApiFixture : IAsyncLifetime
         // Meeting tests queue many e-mails; one worker run must drain the outbox so EmailTests' "nothing is sent twice" holds in any order.
         Environment.SetEnvironmentVariable("Email__BatchSize", "1000");
         Environment.SetEnvironmentVariable("Reminders__PollSeconds", "3600"); // tests drive the reminder worker with RunOnceAsync
+        Environment.SetEnvironmentVariable("Meetings__AutoEndPollSeconds", "3600"); // tests drive the auto-end worker with RunOnceAsync
+        Environment.SetEnvironmentVariable("Integrations__WebhookPollSeconds", "3600"); // tests drive the webhook worker with RunOnceAsync
+        Environment.SetEnvironmentVariable("Integrations__AllowPrivateWebhookTargets", "true"); // the test receiver listens on localhost
         // Phase 4: a fictitious LiveKit. Server calls (Twirp RoomService) go to FakeLiveKit instead of the network.
         Environment.SetEnvironmentVariable("LiveKit__PublicUrl", LiveKitPublicUrl);
         Environment.SetEnvironmentVariable("LiveKit__ApiUrl", "http://livekit.test");
@@ -67,6 +72,12 @@ public sealed class ApiFixture : IAsyncLifetime
         Environment.SetEnvironmentVariable("Recording__FfprobePath", Path.Combine(FfmpegDir, "ffprobe.exe"));
         Environment.SetEnvironmentVariable("Recording__PollSeconds", "3600");
         Environment.SetEnvironmentVariable("Recording__RetentionEnabled", "false");
+        Environment.SetEnvironmentVariable("Chat__StorageRoot", Path.Combine(RecordingRoot, "chat"));
+        Environment.SetEnvironmentVariable("Chat__ScanEnabled", "false");   // tests drive ChatFileScanWorker.RunOnceAsync (no antivirus dependency)
+        Environment.SetEnvironmentVariable("Chat__ScanPollSeconds", "3600");
+        Environment.SetEnvironmentVariable("Chat__SendPermitPer10Seconds", "1000");
+        Environment.SetEnvironmentVariable("Chat__ReminderPollSeconds", "1"); // Phase 4: reminders fire within a second (ChatWorkTests wait for the worker)
+        Environment.SetEnvironmentVariable("Chat__ScheduledPollSeconds", "1"); // Phase 5: scheduled messages are sent within a second (ChatAdvancedTests)
         Factory = new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
         {
             b.UseEnvironment("Testing");
@@ -138,6 +149,20 @@ public sealed class ApiFixture : IAsyncLifetime
             INSERT auth.UserRoles (UserId, RoleId)
             SELECT u.UserId, r.RoleId FROM auth.Users u JOIN auth.Roles r ON r.Code = 'Employee'
             WHERE u.Email IN (N'rhost@test.invalid', N'rpeer@test.invalid', N'rout@test.invalid');
+            """, new { hash });
+
+        // Chat (V028): four colleagues; C-DAN is the outsider in most tests.
+        await c.ExecuteAsync("""
+            INSERT org.Employees (EmployeeCode, FirstName, DisplayName, OfficialEmail, DepartmentId, DesignationId)
+            SELECT v.Code, v.Name, v.Name, v.Email, (SELECT DepartmentId FROM org.Departments WHERE Code = 'TST'), (SELECT DesignationId FROM org.Designations WHERE Code = 'TEX')
+            FROM (VALUES ('C-ANA', N'Ana Chat', N'cana@test.invalid'), ('C-BEN', N'Ben Chat', N'cben@test.invalid'),
+                         ('C-CAT', N'Cat Chat', N'ccat@test.invalid'), ('C-DAN', N'Dan Chat', N'cdan@test.invalid'),
+                         ('C-EVE', N'Eve Listtest', N'ceve@test.invalid'), ('C-FAY', N'Fay Listtest', N'cfay@test.invalid')) v (Code, Name, Email);
+            INSERT auth.Users (Email, PasswordHash, EmployeeId)
+            SELECT e.OfficialEmail, @hash, e.EmployeeId FROM org.Employees e WHERE e.EmployeeCode LIKE 'C-%';
+            INSERT auth.UserRoles (UserId, RoleId)
+            SELECT u.UserId, r.RoleId FROM auth.Users u JOIN auth.Roles r ON r.Code = 'Employee'
+            WHERE u.Email IN (N'cana@test.invalid', N'cben@test.invalid', N'ccat@test.invalid', N'cdan@test.invalid', N'ceve@test.invalid', N'cfay@test.invalid');
             """, new { hash });
 
         // Stand-in for OneInsure's mail procedure: identical parameter list to Util_SendEmail2; records instead of sending.

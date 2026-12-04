@@ -12,9 +12,9 @@ using OneInsure.Connect.Domain.Recording;
 namespace OneInsure.Connect.Api.Recording;
 
 /// <summary>
-/// Administration â†’ Recording policies: /api/v1/admin/recording-policies (+ /categories) and /api/v1/admin/recording/health.
+/// Administration → Recording policies: /api/v1/admin/recording-policies (+ /categories) and /api/v1/admin/recording/health.
 /// Reading: recordings.policy.manage, admin.settings or audit.view. Changing: recordings.policy.manage only (V012, SuperAdmin by
-/// default) â€” recording consent wording, retention and access are compliance decisions, not day-to-day settings, so the broader
+/// default) — recording consent wording, retention and access are compliance decisions, not day-to-day settings, so the broader
 /// admin.settings (also held by the Admin role) is deliberately not enough. Every change is audited (privileged, old + new values).
 /// </summary>
 public static partial class RecordingPolicyEndpoints
@@ -41,13 +41,13 @@ public static partial class RecordingPolicyEndpoints
         return api;
     }
 
-    sealed record RecordingOptionRow(string Category, string PolicyCode, string Title, bool IsEnabled, string Requirement);
+    sealed record RecordingOptionRow(string Category, string PolicyCode, string Title, bool IsEnabled, string Requirement, string ConsentMode);
 
     static async Task<IResult> RecordingOptions(Db db, CancellationToken ct)
     {
         using var c = await db.OpenAsync(ct);
         var rows = await c.QueryAsync<RecordingOptionRow>("""
-            SELECT m.Category, p.PolicyCode, p.Title, p.IsEnabled, p.Requirement
+            SELECT m.Category, p.PolicyCode, p.Title, p.IsEnabled, p.Requirement, p.ConsentMode
             FROM rec.RecordingPolicyCategories m JOIN rec.RecordingPolicies p ON p.PolicyCode = m.PolicyCode
             ORDER BY m.Category
             """);
@@ -55,7 +55,7 @@ public static partial class RecordingPolicyEndpoints
         {
             category = r.Category, policyCode = r.PolicyCode, policyTitle = r.Title,
             // Recording is possible only when the mapped policy is switched on and not set to Disabled.
-            enabled = r.IsEnabled && r.Requirement != "DISABLED", requirement = r.Requirement,
+            enabled = r.IsEnabled && r.Requirement != "DISABLED", requirement = r.Requirement, consentMode = r.ConsentMode,
         }));
     }
 
@@ -129,7 +129,8 @@ public static partial class RecordingPolicyEndpoints
         var consentMode = input.ConsentMode?.Trim().ToUpperInvariant() ?? "";
         if (!RecordingPolicyStore.ConsentModes.Contains(consentMode)) v.Add("consentMode", "Choose consent required or notification only.");
         var expiry = input.ExpiryAction?.Trim().ToUpperInvariant() ?? "";
-        if (!RecordingPolicyStore.ExpiryActions.Contains(expiry)) v.Add("expiryAction", "Choose review only, archive or delete.");
+        if (expiry == "DELETE") v.Add("expiryAction", "Automatic deletion is disabled: recordings are only deleted manually by an authorised user. Choose review only or archive.");
+        else if (!RecordingPolicyStore.ExpiryActions.Contains(expiry)) v.Add("expiryAction", "Choose review only or archive.");
         var notice = v.Required("noticeText", input.NoticeText, 4000, "Consent / notification wording");
         var noticeVersion = v.Required("noticeVersion", input.NoticeVersion, 30, "Wording version");
         if (noticeVersion is not null && !VersionRe().IsMatch(noticeVersion)) v.Add("noticeVersion", "Use letters, digits, '.', '-' or '_' (max 30).");
@@ -240,10 +241,10 @@ public static partial class RecordingPolicyEndpoints
             var customer = Meetings.MeetingEndpoints.IsCustomerCategory(cat);
             if (!RecordingPolicyStore.Codes.Contains(policy) || policy == "CUSTOMER_AUDIO_CALL")
                 v.Add(cat, "Choose a meeting policy (customer audio calls are not meetings).");
-            else if (customer && policy != "CUSTOMER_MEETING")
-                v.Add(cat, "Customer meeting categories must use the customer meetings policy.");
-            else if (!customer && policy == "CUSTOMER_MEETING")
-                v.Add(cat, "Internal meeting categories cannot use the customer meetings policy.");
+            else if (customer && !RecordingPolicyStore.CustomerMeetingCodes.Contains(policy))
+                v.Add(cat, "Customer meeting categories must use a customer policy (customer meetings or customer PLVC calls).");
+            else if (!customer && RecordingPolicyStore.CustomerMeetingCodes.Contains(policy))
+                v.Add(cat, "Internal meeting categories cannot use a customer policy.");
         }
         if (!v.IsValid) return v.Problem();
         using var c = await db.OpenAsync(ct);
@@ -252,7 +253,7 @@ public static partial class RecordingPolicyEndpoints
         foreach (var (cat, policy) in items)
             await c.ExecuteAsync("UPDATE rec.RecordingPolicyCategories SET PolicyCode = @policy, ModifiedUtc = SYSUTCDATETIME(), ModifiedByUserId = @user WHERE Category = @cat AND PolicyCode <> @policy",
                 new { policy, cat, user = ctx.User.UserId() }, tx);
-        await AuditChangeAsync(c, tx, ctx, "RECORDING_POLICY_CATEGORIES_UPDATED", "RecordingPolicy", "categories", "Meeting category â†’ recording policy mapping changed",
+        await AuditChangeAsync(c, tx, ctx, "RECORDING_POLICY_CATEGORIES_UPDATED", "RecordingPolicy", "categories", "Meeting category → recording policy mapping changed",
             before.ToDictionary(x => x.Category, x => x.PolicyCode), items.ToDictionary(x => x.Category, x => x.Policy));
         tx.Commit();
         return Results.Ok((await RecordingPolicyStore.CategoriesAsync(c)).Select(x => new { category = x.Category, policyCode = x.PolicyCode }));
@@ -270,7 +271,7 @@ public static partial class RecordingPolicyEndpoints
         return Results.Ok(new
         {
             available = items.All(i => i.Ok), environment = options.Value.DeploymentEnvironment.ToString(),
-            recorder = "R2 recorder â€” proof of concept (headless Microsoft Edge + FFmpeg). Not production-ready.",
+            recorder = "R2 recorder — proof of concept (headless Microsoft Edge + FFmpeg). Not production-ready.",
             items = items.Select(i => new { name = i.Name, ok = i.Ok, detail = i.Detail }),
             activeJobs = jobs.Active, queuedJobs = jobs.Queued, failedLast24h = jobs.Failed24h,
         });

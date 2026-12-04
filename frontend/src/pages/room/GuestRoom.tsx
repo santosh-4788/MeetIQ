@@ -1,16 +1,18 @@
 ﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { LocalVideoTrack } from 'livekit-client'
 import { ArrowLeft, CircleAlert, DoorOpen, RotateCw, ShieldX } from 'lucide-react'
-import type { JoinInfo } from '../../api/meetings'
+import { joinApi, type JoinInfo } from '../../api/meetings'
 import { guestRecordingApi } from '../../api/recordings'
 import { guestRoomApi, type RoomConnection, type RoomMeetingInfo } from '../../api/room'
+import { guestFeatureCalls } from '../../api/roomFeatures'
 import { ApiError, errorMessage } from '../../api/types'
 import { formatRange, zoneLabel } from '../../lib/format'
 import { MeetingRoom, type RoomExit } from './MeetingRoom'
 import { PreJoin, type MediaChoices, type PreviewTracks } from './PreJoin'
 import { RoomExitScreen } from './RoomExitScreen'
-import { CanvasButton, RoomCanvas, RoomMessage } from './RoomScreens'
+import { CanvasButton, RoomCanvas, RoomLoading, RoomMessage } from './RoomScreens'
 import type { RoomBackend } from './roomUi'
+import { clearRejoin, dropRejoin, markInMeeting, pendingRejoin } from './rejoin'
 
 type Phase =
   | { name: 'prejoin' }
@@ -48,7 +50,9 @@ export default function GuestRoom({
 }) {
   const [token, setToken] = useState(given)
   const [phase, setPhase] = useState<Phase>({ name: 'prejoin' })
-  const [name, setName] = useState(info.displayName ?? '')
+  // The page was refreshed in the meeting (or its waiting room): go straight back in, with the same choices and name.
+  const [rejoining, setRejoining] = useState(pendingRejoin)
+  const [name, setName] = useState((info.participantType === 'GUEST' && rejoining?.name) || info.displayName || '')
   const [media, setMedia] = useState<MediaChoices | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -60,6 +64,9 @@ export default function GuestRoom({
     () => ({
       loadChat: () => guestRoomApi.chat(token),
       postChat: (body) => guestRoomApi.postChat(token, body, isGuest ? name.trim() : undefined),
+      hasEnded: () => joinApi.get(token).then((j) => j.status === 'ENDED' || j.status === 'CANCELLED'),
+      features: guestFeatureCalls(token),
+      screenCompanion: () => guestRoomApi.screenCompanion(token),
       recording: {
         state: () => guestRecordingApi.state(token),
         consent: (decision, version) => guestRecordingApi.consent(token, decision, version),
@@ -70,6 +77,20 @@ export default function GuestRoom({
   )
 
   const onExit = useCallback((exit: RoomExit) => setPhase({ name: 'exit', exit }), [])
+
+  const rejoinStarted = useRef(false)
+  useEffect(() => {
+    if (!rejoining || rejoinStarted.current) return
+    rejoinStarted.current = true
+    dropRejoin()
+    // Failed (e.g. the meeting ended meanwhile): the normal pre-join screen with the reason.
+    void enter(rejoining.media, {}).finally(() => setRejoining(null))
+  }, [rejoining]) // eslint-disable-line react-hooks/exhaustive-deps -- once per page load
+  // In the meeting or waiting for the host: a refresh comes back here. Left, removed, ended or turned away: it does not.
+  useEffect(() => {
+    if ((phase.name === 'room' || phase.name === 'waiting') && media) markInMeeting(media, isGuest ? name.trim() : undefined)
+    else clearRejoin()
+  }, [phase.name, media]) // eslint-disable-line react-hooks/exhaustive-deps -- the name is fixed once in
   const back = <CanvasButton variant="secondary" leftIcon={<ArrowLeft className="size-4" />} onClick={onClose}>{backLabel}</CanvasButton>
 
   // The preview tracks stay alive through the waiting room (shown there) and are published in the room.
@@ -104,6 +125,19 @@ export default function GuestRoom({
         return true
       }
       if (e instanceof ApiError && e.status === 404 && token) {
+        // IL-05 (14 Nov 2026): a person the host removed with "Do not allow them to rejoin" is told so plainly - not "this link
+        // needs to be refreshed". The token is kept, so trying again in this browser gets the same answer.
+        const reason = await joinApi.get(token).then(() => '', (x: unknown) => (x instanceof ApiError ? String(x.details.reason ?? '') : ''))
+        if (/removed by the host/i.test(reason)) {
+          setPhase({
+            name: 'refused',
+            title: 'You can no longer join this meeting',
+            message: 'The host removed you from this meeting and turned off rejoining. Contact the organiser if you think this was a mistake.',
+          })
+          tracksRef.current = previews
+          releaseTracks()
+          return true
+        }
         // A remembered personal token (from an earlier visit) no longer works - forget it and let a retry ask the
         // server for a fresh one, rather than silently failing the same way every time.
         onInvalidToken?.()
@@ -152,11 +186,14 @@ export default function GuestRoom({
         <RoomExitScreen
           exit={phase.exit}
           title={info.title}
+          meetingCode={info.meetingCode}
+          timeZoneId={tz}
           back={back}
           rejoin={<CanvasButton leftIcon={<RotateCw className="size-4" />} onClick={() => setPhase({ name: 'prejoin' })}>Rejoin</CanvasButton>}
         />
       )
     default:
+      if (rejoining) return <RoomLoading label="Rejoining the meeting…" />
       return (
         <PreJoin
           title={info.title}

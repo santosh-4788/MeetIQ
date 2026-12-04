@@ -35,7 +35,7 @@ public abstract record AuthOutcome
 public sealed record MfaVerifyRequest(string? MfaToken, string? Code, string? Method, bool RememberDevice);
 
 public sealed class AuthService(Db db, Passwords passwords, IClock clock, IOptions<SecurityOptions> securityOptions,
-    IOptions<PublicEndpointOptions> endpoints, IOptions<EmailOptions> emailOptions, MfaService mfa, ILogger<AuthService> log)
+    IOptions<PublicEndpointOptions> endpoints, IOptions<EmailOptions> emailOptions, MfaService mfa, ILogger<AuthService> log, DailyLogoutService daily)
 {
     const string InvalidCredentials = "The login ID or password is incorrect.";
     SecurityOptions Sec => securityOptions.Value;
@@ -100,8 +100,29 @@ public sealed class AuthService(Db db, Passwords passwords, IClock clock, IOptio
         await RecordAttemptAsync(c, login, userId, true, null, client);
         var (token, persistentUntil) = await CreateSessionAsync(c, userId, rememberMe, client);
         await Audit.WriteUserAsync(c, "USER", userId, "LOGIN", userId, summary, client.Ip);
+        await AutoLinkEmployeeAsync(c, userId, client.Ip);
         var user = (await GetUserSummaryAsync(c, userId))!;
         return new AuthOutcome.Success(user, token, persistentUntil, mustChangePassword, trustedDeviceToken);
+    }
+
+    /// <summary>
+    /// An account that is not linked to an employee (created "e-mail only", or before its employee record existed) cannot
+    /// schedule meetings or have a calendar. If exactly one ACTIVE employee has this account's e-mail as official e-mail and
+    /// that employee has no account yet, the two are linked at sign-in (audited). Anything ambiguous is left for an administrator.
+    /// </summary>
+    internal static async Task AutoLinkEmployeeAsync(IDbConnection c, long userId, string? ip)
+    {
+        var linked = await c.ExecuteAsync("""
+            UPDATE u SET EmployeeId = e.EmployeeId
+            FROM auth.Users u
+            JOIN org.Employees e ON e.OfficialEmail = u.Email AND e.IsActive = 1
+            WHERE u.UserId = @userId AND u.EmployeeId IS NULL
+              AND NOT EXISTS (SELECT 1 FROM auth.Users x WHERE x.EmployeeId = e.EmployeeId)
+              AND (SELECT COUNT(*) FROM org.Employees e2 WHERE e2.OfficialEmail = u.Email AND e2.IsActive = 1) = 1
+            """, new { userId });
+        if (linked > 0)
+            await Audit.WriteUserAsync(c, "SYSTEM", null, "USER_EMPLOYEE_LINKED", userId,
+                "Account linked automatically at sign-in to the employee with the same official e-mail", ip, privileged: true);
     }
 
     /// <summary>Counts a failed password or MFA code; the threshold-th failure locks the account for LockoutMinutes (atomic).</summary>
@@ -160,14 +181,32 @@ public sealed class AuthService(Db db, Passwords passwords, IClock clock, IOptio
     async Task<(string Token, DateTime? PersistentUntil)> CreateSessionAsync(IDbConnection c, long userId, bool rememberMe, ClientInfo client)
     {
         var now = clock.UtcNow;
-        var absolute = rememberMe ? now.AddDays(Sec.RememberMeDays) : now.AddHours(Sec.SessionAbsoluteHours);
-        var idle = now.AddMinutes(Sec.SessionIdleMinutes);
         var token = Tokens.New();
+        // 25 Nov 2026 policy: no daily 23:30 sign-out. A session lasts while it is used and ends after Security:InactivityDays
+        // (10) days without activity (ExpiresUtc = LastActivityUtc + 10 days, checked on every request). The cookie is
+        // persistent, so closing the browser or restarting the PC keeps the sign-in.
+        if (Sec.InactivityDays > 0)
+        {
+            var max = now.AddDays(Math.Max(Sec.SessionMaxDays, Sec.InactivityDays));
+            var until = now.AddDays(Sec.InactivityDays);
+            await c.ExecuteAsync("""
+                INSERT auth.UserSessions (SessionId, TokenHash, UserId, CreatedUtc, LastSeenUtc, LastActivityUtc, ExpiresUtc, AbsoluteExpiryUtc, IpAddress, UserAgent)
+                VALUES (NEWID(), @hash, @userId, @now, @now, @now, @exp, @abs, @ip, @ua)
+                """, new { hash = Tokens.Hash(token), userId, now, exp = until, abs = max, ip = client.Ip, ua = client.UserAgent });
+            return (token, max);
+        }
+        // Earlier policy (kept for Security:InactivityDays = 0): the daily logout, or the fixed absolute limits.
+        var nightly = daily.NextCutoffUtc(now);
+        var absolute = nightly is { } cutoff ? cutoff
+            : rememberMe ? now.AddDays(Sec.RememberMeDays) : now.AddHours(Sec.SessionAbsoluteHours);
+        var idle = Sec.SessionIdleMinutes > 0 ? now.AddMinutes(Sec.SessionIdleMinutes) : absolute;
         await c.ExecuteAsync("""
             INSERT auth.UserSessions (SessionId, TokenHash, UserId, CreatedUtc, LastSeenUtc, ExpiresUtc, AbsoluteExpiryUtc, IpAddress, UserAgent)
             VALUES (NEWID(), @hash, @userId, @now, @now, @exp, @abs, @ip, @ua)
             """, new { hash = Tokens.Hash(token), userId, now, exp = idle < absolute ? idle : absolute, abs = absolute, ip = client.Ip, ua = client.UserAgent });
-        return (token, rememberMe ? absolute : null);
+        // 23 Nov 2026: with the daily logout on, the sign-in survives closing the browser (persistent cookie) until the
+        // nightly cutoff or a manual logout, with or without "Remember me".
+        return (token, rememberMe || nightly is not null ? absolute : null);
     }
 
     public async Task LogoutAsync(long userId, Guid sessionId, ClientInfo client, CancellationToken ct)
@@ -193,9 +232,7 @@ public sealed class AuthService(Db db, Passwords passwords, IClock clock, IOptio
             SELECT u.PublicId, e.DisplayName, u.Email,
                    COALESCE(u.EmployeeCode, e.EmployeeCode) AS EmployeeCode, d.Name AS Department, g.Name AS Designation,
                    (SELECT STRING_AGG(r.Code, ',') FROM auth.UserRoles ur JOIN auth.Roles r ON r.RoleId = ur.RoleId WHERE ur.UserId = u.UserId) AS Roles,
-                   (SELECT STRING_AGG(x.Code, ',') FROM (SELECT DISTINCT p.Code FROM auth.UserRoles ur
-                        JOIN auth.RolePermissions rp ON rp.RoleId = ur.RoleId JOIN auth.Permissions p ON p.PermissionId = rp.PermissionId
-                        WHERE ur.UserId = u.UserId) x) AS Permissions,
+                   (SELECT STRING_AGG(x.Code, ',') FROM auth.EffectivePermissions(u.UserId) x) AS Permissions,
                    u.TimeZoneId, u.MustChangePassword, CAST(CASE WHEN e.EmployeeId IS NULL THEN 0 ELSE 1 END AS BIT) AS EmployeeLinked
             FROM auth.Users u
             LEFT JOIN org.Employees e ON e.EmployeeId = u.EmployeeId

@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
-import { useLocalParticipant, useMediaDeviceSelect, useParticipants } from '@livekit/components-react'
+import { useLocalParticipant, useMediaDeviceSelect } from '@livekit/components-react'
+import { usePeople } from './androidApp'
 import { ConnectionQuality, supportsAudioOutputSelection, type Participant } from 'livekit-client'
-import { Check, CircleAlert, Crown, DoorOpen, Hand, Lock, LockOpen, LoaderCircle, Mic, MicOff, PlayCircle, RotateCw, SendHorizontal, UserMinus, Video, VideoOff, X } from 'lucide-react'
+import { Check, CircleAlert, Crown, Headset, DoorOpen, Hand, Lock, LockOpen, LoaderCircle, Mic, MicOff, PlayCircle, RotateCw, SendHorizontal, UserMinus, Video, VideoOff, X } from 'lucide-react'
 import { CHAT_MAX_LENGTH, type WaitingEntry } from '../../api/room'
+import { SUPPORT } from '../../config'
 import type { RoomRecordingState } from '../../api/recordings'
 import { errorMessage } from '../../api/types'
 import { ConfirmDialog } from '../../components/ui/Overlay'
@@ -24,7 +26,7 @@ export type ChatMessage = {
   state: 'sent' | 'saving' | 'failed'
 }
 
-function PanelHeader({ title, subtitle, action, onClose }: { title: string; subtitle?: ReactNode; action?: ReactNode; onClose: () => void }) {
+export function PanelHeader({ title, subtitle, action, onClose }: { title: string; subtitle?: ReactNode; action?: ReactNode; onClose: () => void }) {
   return (
     <div className="flex items-start justify-between gap-3 border-b border-white/[0.07] px-4 py-3.5">
       <div className="min-w-0">
@@ -151,7 +153,7 @@ export function PeoplePanel({
   locked?: boolean
   onToggleLocked?: () => Promise<void> | void
 }) {
-  const participants = useParticipants()
+  const participants = usePeople()
   const ui = useRoomUiOptional()
   const host = ui?.backend.host
   const toast = useToast()
@@ -308,7 +310,7 @@ export function PeoplePanel({
                     <p className="truncate text-[13.5px] font-semibold">{w.name}</p>
                     <p className="text-[11.5px] text-white/55">
                       {w.type === 'CUSTOMER' ? 'Customer' : w.type === 'EMPLOYEE' ? 'Colleague (not invited)' : 'Guest'}
-                      {w.viaLink ? ' · via meeting link' : ''} · waiting since {formatTime(w.enteredUtc, 'Asia/Kolkata')}
+                      {w.viaLink ? ' · via meeting link' : ''}{w.rejoin ? ' · asking to rejoin' : ''} · waiting since {formatTime(w.enteredUtc, 'Asia/Kolkata')}
                     </p>
                   </div>
                   <button type="button" disabled={busy === w.id} onClick={() => void decide(w, false)} className="h-8 rounded-md px-2.5 text-[12.5px] font-semibold text-white/70 hover:bg-white/10 hover:text-white" data-testid="waiting-reject">
@@ -322,6 +324,7 @@ export function PeoplePanel({
             </ul>
           </section>
         )}
+        {/* GoodDay #14226: no hand-over note here any more - "Make host" next to each colleague is self-explanatory. */}
         <ul className="flex flex-col py-2" data-testid="participant-list">
           {sorted.map((p) => (
             <PersonRow
@@ -355,7 +358,10 @@ export function PeoplePanel({
           toast.success(`${removing.name || 'The participant'} was removed${block ? ' and cannot come back' : ''}.`)
         }}
       >
-        <p>They are disconnected now. Customers and guests must wait in the waiting room again if they rejoin.</p>
+        {/* GoodDay #14225: says what will happen (it used to read "They are disconnected now" before anything had happened). */}
+        <p data-testid="remove-explainer">
+          {removing?.name || 'They'} will be removed from the call straight away. If a customer or guest opens their link again, they wait in the waiting room until a host lets them in.
+        </p>
         <label className="mt-3 flex items-start gap-2 text-[13px]">
           <input type="checkbox" className="mt-0.5" checked={block} onChange={(e) => setBlock(e.target.checked)} data-testid="remove-block" />
           <span>Do not allow them to rejoin this meeting (their personal link stops working).</span>
@@ -383,6 +389,7 @@ const consentBadge: Record<string, { label: string; className: string }> = {
   PENDING: { label: 'Awaiting consent', className: 'text-warning' },
   DENIED: { label: 'Declined', className: 'text-danger' },
   WITHDRAWN: { label: 'Withdrawn', className: 'text-danger' },
+  DISCONNECTED: { label: 'Disconnected', className: 'text-white/50' },
 }
 
 function PersonRow({
@@ -456,8 +463,10 @@ function PersonRow({
       {(canMute || canRequestUnmute || canDisableCamera || canRemove || canTransferHost) && (
         <span className="flex items-center gap-1">
           {canTransferHost && (
-            <button type="button" disabled={busy} onClick={onTransferHost} title={`Make ${name} host`} aria-label={`Make ${name} host`} className="flex size-8 items-center justify-center rounded-md text-white/70 hover:bg-cyan-400/20 hover:text-cyan-300" data-testid="participant-make-host">
-              <Crown className="size-4" />
+            // GoodDay #14219: a labelled action (was an unlabelled crown icon that people did not notice).
+            <button type="button" disabled={busy} onClick={onTransferHost} title={`Make ${name} the host`} aria-label={`Make ${name} host`}
+              className="inline-flex h-8 items-center gap-1 rounded-full bg-cyan-400/15 px-2.5 text-[11.5px] font-semibold text-cyan-200 hover:bg-cyan-400/25 hover:text-white" data-testid="participant-make-host">
+              <Crown className="size-3.5" aria-hidden /> Make host
             </button>
           )}
           {canMute && (
@@ -574,7 +583,7 @@ function TestSpeakerButton({ deviceId }: { deviceId: string }) {
   )
 }
 
-export function SettingsPanel({ onClose }: { onClose: () => void }) {
+export function SettingsPanel({ onClose, extra }: { onClose: () => void; /** Optional meeting features (background, noise, camera switch) - only when switched on. */ extra?: ReactNode }) {
   const { localParticipant } = useLocalParticipant()
   const outputSelectable = supportsAudioOutputSelection()
   return (
@@ -583,6 +592,7 @@ export function SettingsPanel({ onClose }: { onClose: () => void }) {
       <div className="oic-scroll flex flex-col gap-4 overflow-y-auto px-4 py-4">
         <DeviceList kind="videoinput" label="Camera" />
         <DeviceList kind="audioinput" label="Microphone" />
+        {extra}
         {outputSelectable ? (
           <DeviceList kind="audiooutput" label="Speaker / audio output" trailing={(id) => <TestSpeakerButton deviceId={id} />} />
         ) : (
@@ -599,7 +609,21 @@ export function SettingsPanel({ onClose }: { onClose: () => void }) {
           <CircleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
           On a weak network the video quality adapts automatically and your voice is given priority. You are connected as {localParticipant.name || 'yourself'}.
         </p>
+        <SupportLine />
       </div>
     </>
+  )
+}
+
+/** In-room help contact. Lives in Settings (desktop) and the More sheet (phones) - never in the control bar, where the
+    sign-in layout's footer line used to show through and sit on top of the buttons. */
+export function SupportLine({ className }: { className?: string }) {
+  return (
+    <p className={cn('flex flex-wrap items-center justify-center gap-1.5 text-center text-[12px] leading-5 text-white/60', className)} data-testid="room-support">
+      <Headset className="size-3.5 shrink-0" aria-hidden /> Need help?{' '}
+      <a href={`mailto:${SUPPORT.email}`} target="_blank" rel="noreferrer" className="font-medium text-white/85 hover:text-white hover:underline">
+        {SUPPORT.email}
+      </a>
+    </p>
   )
 }

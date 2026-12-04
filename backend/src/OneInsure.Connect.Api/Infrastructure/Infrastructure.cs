@@ -5,9 +5,18 @@ namespace OneInsure.Connect.Api.Infrastructure;
 
 public sealed class SecurityOptions
 {
-    public int SessionIdleMinutes { get; set; } = 30;
+    /// <summary>0 = no idle timeout (default since 12 Nov 2026): sessions end only at the daily logout or on sign-out/revocation.</summary>
+    public int SessionIdleMinutes { get; set; } = 0;
     public int SessionAbsoluteHours { get; set; } = 12;
     public int RememberMeDays { get; set; } = 7;
+    /// <summary>
+    /// 25 Nov 2026: a portal session ends after this many days without user activity (0 = off). Activity is recorded by
+    /// POST /auth/activity (the portal sends it on clicks, typing, taps and page changes; sign-in counts too) and moves
+    /// auth.UserSessions.LastActivityUtc / ExpiresUtc. Background requests (polling, live updates) do not extend it.
+    /// </summary>
+    public int InactivityDays { get; set; } = 10;
+    /// <summary>Hard upper limit of one sign-in while inactivity sign-out is on (it is kept active by use).</summary>
+    public int SessionMaxDays { get; set; } = 365;
     public int LockoutThreshold { get; set; } = 5;
     public int LockoutMinutes { get; set; } = 15;
     public int PasswordResetMinutes { get; set; } = 30;
